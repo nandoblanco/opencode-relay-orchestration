@@ -24,11 +24,12 @@ export function migrate(value: unknown): RecordInfo {
   return record
 }
 export function validateCheck(check: Check) {
-  if (!check || typeof check !== 'object' || Object.keys(check).some(key => !['id', 'name', 'adapter', 'command', 'policy', 'scope', 'reason', 'screenshotDir', 'timeoutMs'].includes(key))) throw new StoreError('invalid_op')
+  if (!check || typeof check !== 'object' || Object.keys(check).some(key => !['id', 'name', 'adapter', 'command', 'policy', 'scope', 'preflight', 'reason', 'screenshotDir', 'timeoutMs'].includes(key))) throw new StoreError('invalid_op')
   for (const [key, max] of [['id', 200], ['name', 120], ['command', 160]] as const) if (typeof check[key] !== 'string' || !check[key].trim() || Array.from(check[key]).length > max) throw new StoreError('invalid_op')
   for (const value of [check.name, check.command, check.reason, check.screenshotDir]) if (typeof value === 'string' && /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u{e0000}-\u{e007f}]/u.test(value)) throw new StoreError('invalid_op')
   if (!['command', 'playwright'].includes(check.adapter) || !['automated-required', 'manual-allowed', 'not-applicable'].includes(check.policy)) throw new StoreError('invalid_op')
   if (check.scope !== undefined && !['task', 'final'].includes(check.scope)) throw new StoreError('invalid_op')
+  if (check.preflight !== undefined && (typeof check.preflight !== 'boolean' || (check.preflight && checkScope(check) !== 'task'))) throw new StoreError('invalid_op')
   if (check.reason !== undefined && (typeof check.reason !== 'string' || Array.from(check.reason).length > 500) || check.policy === 'not-applicable' && !check.reason?.trim()) throw new StoreError('invalid_op')
   if (check.screenshotDir !== undefined && (check.adapter !== 'playwright' || typeof check.screenshotDir !== 'string' || !check.screenshotDir.trim() || /^(?:[a-z]:|[\\/])/i.test(check.screenshotDir) || check.screenshotDir.split(/[\\/]/).includes('..'))) throw new StoreError('invalid_op')
   if (check.timeoutMs !== undefined && (!Number.isSafeInteger(check.timeoutMs) || check.timeoutMs <= 0 || check.timeoutMs > 1800000)) throw new StoreError('invalid_op')
@@ -67,7 +68,10 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
     if (!checks.length) return
     const taskChecks = checks.filter(check => checkScope(check) === 'task')
     const finalChecks = checks.filter(check => checkScope(check) === 'final')
+    const midFlightTaskChecks = taskChecks.filter(check => check.exemptReviewIDs?.length)
+    const activeCheckIDs = new Set(checks.map(check => check.id))
     const runs = await listRuns(record.id); const evidence = await listEvidence(record.id)
+    const evidenceByID = new Map(evidence.map(item => [item.id, item]))
     const valid = (item: Evidence | undefined, check: Check) => Boolean(item && (item.result === 'passed' || item.result === 'manually verified' && check.policy === 'manual-allowed'))
     const entries = record.tasks.map(task => {
       const build = runs.findLast(run => run.taskID === task.id && run.stage === 'build' && run.status === 'reported')
@@ -75,17 +79,31 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
       return { task, build, review }
     })
     let finalSatisfied = !finalChecks.length
+    const midFlightSatisfied = new Set<string>()
     for (const { task, build, review } of entries) {
       if (!build || !review || review.startedAt < build.startedAt || !review.evidenceIDs) throw new StoreError('verification_incomplete')
-      const taskCurrent = taskChecks.map(check => evidence.findLast(item => item.taskID === task.id && item.checkID === check.id && item.buildRunID === build.id))
-      if (taskCurrent.some((item, index) => !valid(item, taskChecks[index])) || taskCurrent.some(item => !review.evidenceIDs!.includes(item!.id))) throw new StoreError('verification_incomplete')
+      const requiredTaskChecks = taskChecks.filter(check => !check.exemptReviewIDs?.includes(review.id))
+      const taskCurrent = requiredTaskChecks.map(check => evidence.findLast(item => item.taskID === task.id && item.checkID === check.id && item.buildRunID === build.id))
+      if (taskCurrent.some((item, index) => !valid(item, requiredTaskChecks[index])) || taskCurrent.some(item => !review.evidenceIDs!.includes(item!.id))) throw new StoreError('verification_incomplete')
       const finalCurrent = finalChecks.map(check => evidence.findLast(item => item.taskID === task.id && item.checkID === check.id && item.buildRunID === build.id))
       const hasFinalEvidence = finalChecks.length > 0 && finalCurrent.every((item, index) => valid(item, finalChecks[index])) && finalCurrent.every(item => review.evidenceIDs!.includes(item!.id))
+      const relevantEvidenceIDs = review.evidenceIDs.filter(id => {
+        const item = evidenceByID.get(id)
+        return !item || item.taskID !== task.id || item.buildRunID !== build.id || activeCheckIDs.has(item.checkID)
+      })
       const expectedLength = hasFinalEvidence ? taskCurrent.length + finalCurrent.length : taskCurrent.length
-      if (review.evidenceIDs.length !== expectedLength) throw new StoreError('verification_incomplete')
-      if (hasFinalEvidence && entries.every(other => other.build && review.startedAt >= other.build.startedAt && (!other.build.endedAt || review.startedAt >= other.build.endedAt))) finalSatisfied = true
+      if (relevantEvidenceIDs.length !== expectedLength) throw new StoreError('verification_incomplete')
+      const isFreshAcrossAllBuilds = entries.every(other => other.build && review.startedAt >= other.build.startedAt && (!other.build.endedAt || review.startedAt >= other.build.endedAt))
+      if (hasFinalEvidence && isFreshAcrossAllBuilds) finalSatisfied = true
+      if (isFreshAcrossAllBuilds) {
+        for (const check of midFlightTaskChecks) {
+          const item = evidence.findLast(entry => entry.taskID === task.id && entry.checkID === check.id && entry.buildRunID === build.id)
+          if (valid(item, check) && review.evidenceIDs.includes(item!.id)) midFlightSatisfied.add(check.id)
+        }
+      }
     }
     if (!finalSatisfied) throw new StoreError('verification_incomplete')
+    if (midFlightTaskChecks.some(check => !midFlightSatisfied.has(check.id))) throw new StoreError('verification_incomplete')
   }
   async function listRuns(recordID: string): Promise<RunInfo[]> {
     await get(recordID)
@@ -209,28 +227,45 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
       }
       return changed
     },
-    mutate(id: string, revision: number, op: Op) {
+    async mutate(id: string, revision: number, op: Op) {
+      const runs = op.type === 'addCheck' ? await listRuns(id).catch(() => []) : []
       return write(id, revision, record => {
         if (record.phase === 'completed' || record.phase === 'cancelled') throw new StoreError('invalid_op')
         if (op.type === 'addCheck' || op.type === 'removeCheck') {
-          if (record.phase !== 'draft') throw new StoreError('invalid_op')
+          if (!['draft', 'interrupted'].includes(record.phase)) throw new StoreError('invalid_op')
           if (op.type === 'addCheck') {
-            validateCheck(op.check)
-            if (record.checks.some(check => check.id === op.check.id || check.name.trim() === op.check.name.trim())) throw new StoreError('invalid_op')
+            const check = structuredClone(op.check)
+            delete check.exemptReviewIDs
+            validateCheck(check)
+            if (record.checks.some(existing => existing.id === check.id || existing.name.trim() === check.name.trim())) throw new StoreError('invalid_op')
             if (record.checks.length >= 20) throw new StoreError('limit_exceeded')
-            record.checks.push(structuredClone(op.check))
+            if (record.phase === 'interrupted' && checkScope(check) === 'task') {
+              const exempt = record.tasks.filter(task => task.status === 'completed').map(task => runs.findLast(run => run.taskID === task.id && run.stage === 'review' && run.status === 'reported' && run.report && 'verdict' in run.report && run.report.verdict === 'approve')?.id).filter((runID): runID is string => Boolean(runID))
+              if (exempt.length) check.exemptReviewIDs = exempt
+            }
+            record.checks.push(check)
           } else {
             const index = record.checks.findIndex(check => check.id === op.checkID)
             if (index < 0) throw new StoreError('invalid_op')
             record.checks.splice(index, 1)
           }
-          record.planRevision++
+          record.planRevision++; record.phase = 'draft'; delete record.interruptReason
         } else if (op.type === 'addTask' && typeof op.title === 'string' && op.title.trim()) {
           if (!['draft', 'approved', 'interrupted'].includes(record.phase)) throw new StoreError('invalid_op')
           if (Array.from(op.title.trim()).length > 2000 || record.tasks.length >= 200) throw new StoreError('limit_exceeded')
           const scoped = validateAllowedPaths(op.allowedPaths)
           if (!scoped.ok) throw new StoreError(scoped.code, undefined, scoped.message)
           record.tasks.push({ id: randomUUID(), title: op.title.trim(), status: 'pending', fixCycles: 0, ...(scoped.paths ? { allowedPaths: scoped.paths } : {}), updatedAt: new Date().toISOString() })
+          record.planRevision++; record.phase = 'draft'; delete record.interruptReason
+        } else if (op.type === 'updateTaskScope') {
+          if (!['draft', 'approved', 'interrupted'].includes(record.phase)) throw new StoreError('invalid_op')
+          const task = record.tasks.find(task => task.id === op.taskID)
+          if (!task) throw new StoreError('invalid_op')
+          const scoped = op.allowedPaths?.length ? validateAllowedPaths(op.allowedPaths) : { ok: true as const, paths: undefined }
+          if (!scoped.ok) throw new StoreError(scoped.code, undefined, scoped.message)
+          if (scoped.paths) task.allowedPaths = scoped.paths
+          else delete task.allowedPaths
+          task.updatedAt = new Date().toISOString()
           record.planRevision++; record.phase = 'draft'; delete record.interruptReason
         } else if (op.type === 'setTaskStatus' && statuses.includes(op.status)) {
           if (['running'].includes(record.phase)) throw new StoreError('invalid_op')
@@ -244,7 +279,33 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
             if (task.fixCycles >= maxFixCycles) throw new StoreError('limit_exceeded')
             task.fixCycles++
           }
+          if (task.status === 'blocked' && op.status === 'pending') {
+            task.fixCycles = 0
+            delete task.owner
+          }
           task.status = op.status; task.updatedAt = new Date().toISOString()
+        } else if (op.type === 'retryTasks') {
+          const deadlockedRunning = record.phase === 'running' && !record.tasks.some(task => task.status === 'running')
+          if (record.phase !== 'interrupted' && record.phase !== 'approved' && !deadlockedRunning) throw new StoreError('invalid_op')
+          if (!isApproved(record, 'plan')) throw new StoreError('approval_required')
+          if (op.hint !== undefined) {
+            if (typeof op.hint !== 'string') throw new StoreError('invalid_op')
+            if (Array.from(op.hint.trim()).length > 1000) throw new StoreError('limit_exceeded')
+          }
+          const hint = op.hint?.trim() || undefined
+          const targets = op.taskID !== undefined
+            ? record.tasks.filter(task => task.id === op.taskID && task.status === 'blocked')
+            : record.tasks.filter(task => task.status === 'blocked')
+          if (!targets.length) throw new StoreError('invalid_op')
+          const now = new Date().toISOString()
+          for (const task of targets) {
+            task.status = 'pending'; task.fixCycles = 0; delete task.owner
+            if (hint) task.retryHint = hint
+            else delete task.retryHint
+            task.updatedAt = now
+          }
+          delete record.interruptReason
+          record.phase = 'running'
         } else if (op.type === 'assignTask') {
           if (record.phase === 'running') throw new StoreError('invalid_op')
           const task = record.tasks.find(task => task.id === op.taskID)
@@ -257,6 +318,16 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
           if ((action === 'start' || action === 'resume') && !isApproved(record, 'plan')) throw new StoreError('approval_required')
           if (action === 'complete' && (!record.tasks.length || !record.tasks.every(task => task.status === 'completed'))) throw new StoreError('invalid_op')
           if (['complete'].includes(action)) throw new StoreError('approval_required')
+          const shouldUnblock = action === 'start' || (action === 'resume' && !record.tasks.some(task => task.status === 'pending' || task.status === 'running'))
+          if (shouldUnblock) {
+            const blocked = record.tasks.filter(task => task.status === 'blocked')
+            if (blocked.length) {
+              const now = new Date().toISOString()
+              for (const task of blocked) {
+                task.status = 'pending'; task.fixCycles = 0; delete task.owner; task.updatedAt = now
+              }
+            }
+          }
           if (op.type === 'cancel' && op.cancelReason !== undefined) {
             if (record.phase !== 'draft' || !op.cancelReason.trim()) throw new StoreError('invalid_op')
             if (Array.from(op.cancelReason.trim()).length > 500) throw new StoreError('limit_exceeded')

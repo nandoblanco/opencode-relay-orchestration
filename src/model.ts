@@ -4,7 +4,7 @@ export const phases = ['draft', 'approved', 'running', 'interrupted', 'completed
 export type Phase = typeof phases[number]
 export type Owner = { role: 'planner' | 'builder' | 'reviewer'; sessionID?: string }
 export type BuildReport = { outcome: 'done' | 'blocked'; summary: string; checks: { command: string; result: 'passed' | 'failed' }[] }
-export type Check = { id: string; name: string; adapter: 'command' | 'playwright'; command: string; policy: 'automated-required' | 'manual-allowed' | 'not-applicable'; scope?: 'task' | 'final'; reason?: string; screenshotDir?: string; timeoutMs?: number }
+export type Check = { id: string; name: string; adapter: 'command' | 'playwright'; command: string; policy: 'automated-required' | 'manual-allowed' | 'not-applicable'; scope?: 'task' | 'final'; preflight?: boolean; reason?: string; screenshotDir?: string; timeoutMs?: number; exemptReviewIDs?: string[] }
 export function checkScope(check: Check): 'task' | 'final' { return check.scope ?? 'task' }
 export function isFinalTask(record: RecordInfo, taskID: string) {
   return record.tasks.length > 0 && record.tasks.every(task => task.id === taskID || task.status === 'completed')
@@ -41,11 +41,11 @@ export type RecordInfo = {
   createdAt: string; updatedAt: string
   pendingApproval?: { key: string; revision: number }
   approvalResult?: { revision: number; outcome: 'approved' | 'rejected' | 'stale' | 'withdrawn'; at: string }
-  tasks: { id: string; title: string; status: Status; owner?: Owner; fixCycles: number; allowedPaths?: string[]; updatedAt: string }[]
+  tasks: { id: string; title: string; status: Status; owner?: Owner; fixCycles: number; allowedPaths?: string[]; retryHint?: string; updatedAt: string }[]
   checks: Check[]
   approvals: { kind: 'plan'; revision: number; planRevision: number; approvedAt: string; source: 'permission-assert' }[]
 }
-export type Op = { type: 'addCheck'; check: Check } | { type: 'removeCheck'; checkID: string } | { type: 'addTask'; title: string; allowedPaths?: string[] } | { type: 'setTaskStatus'; taskID: string; status: Status } | { type: 'assignTask'; taskID: string; owner: Owner } | { type: 'start' | 'resume' | 'complete' } | { type: 'cancel'; cancelReason?: string } | { type: 'interrupt'; reason: string }
+export type Op = { type: 'addCheck'; check: Check } | { type: 'removeCheck'; checkID: string } | { type: 'addTask'; title: string; allowedPaths?: string[] } | { type: 'updateTaskScope'; taskID: string; allowedPaths?: string[] } | { type: 'setTaskStatus'; taskID: string; status: Status } | { type: 'assignTask'; taskID: string; owner: Owner } | { type: 'retryTasks'; taskID?: string; hint?: string } | { type: 'start' | 'resume' | 'complete' } | { type: 'cancel'; cancelReason?: string } | { type: 'interrupt'; reason: string }
 export function isApproved(record: RecordInfo, kind: 'plan') {
   if ((record.schemaVersion as number) >= 2) return record.approvals.findLast(approval => approval.kind === kind)?.planRevision === record.planRevision
   let revision = record.revision

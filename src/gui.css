@@ -460,6 +460,7 @@
 .relay-task-controls {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(7.25rem, 1fr));
+  align-items: end;
   gap: 0.5rem;
   max-width: 28rem;
   padding-top: 0.25rem;
@@ -681,6 +682,17 @@
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
+}
+
+.relay-retry-hint {
+  max-width: 28rem;
+}
+
+.relay-scope-form {
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.375rem;
+  border: 1px dashed var(--relay-border-strong);
+  background: var(--relay-bg);
 }
 
 /* Details / Accordions */

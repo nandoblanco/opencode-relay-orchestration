@@ -7,11 +7,11 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { auditMarkdown } from './report.ts'
 import { effectiveConfig, configSummary, roles, probeKey, type ConfigInput, type SavedConfig, type ConfigReport, type ProbeResult } from './config.ts'
-import { createOrchestrator, cleanTitle as promptTitle, reportSchema, workerApiDenials } from './orchestrator.ts'
+import { createOrchestrator, cleanTitle as promptTitle, reportSchema, summarizeError, workerApiDenials } from './orchestrator.ts'
 import { Tool } from '@opencode/schema/tool'
 import { preflight, runCheck } from './verify.ts'
 import { registerPlanner, plannerTools } from './planner.ts'
-import { checkScopeViolation } from './scope.ts'
+import { checkScopeViolation, EDIT_ACTIONS } from './scope.ts'
 
 export const approveAction = 'relay.approve'
 export const signOffAction = 'relay.signoff'
@@ -178,7 +178,7 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
       const probe = model && role === 'reviewer' ? imageErrors.get(probeKey(model)) ?? await ctx.storage.get(probeKey(model)) as ProbeResult | undefined : undefined
       checks.push({ role, ...(model ? { model } : {}), exists: Boolean(found), enabled: Boolean(found?.enabled), variant, tools: Boolean(found?.capabilities.tools), image: !model ? 'not configured' : role !== 'reviewer' ? 'not required' : probe?.status ?? (found?.capabilities.input.includes('image') ? 'declared' : 'unavailable'), errors, ...(probe ? { probe } : {}) })
     }
-    return { roles: checks, errors: config.errors, limits: config.limits, enableProbe: config.enableProbe, widths: config.widths, autoStart: config.autoStart, explorer: config.explorer, brainstormFirst: config.brainstormFirst, source: config.source, summary: configSummary(config) }
+    return { roles: checks, errors: config.errors, limits: config.limits, enableProbe: config.enableProbe, widths: config.widths, autoStart: config.autoStart, explorer: config.explorer, brainstormFirst: config.brainstormFirst, reviewMode: config.reviewMode, source: config.source, summary: configSummary(config) }
   }
   async function validateSession(sessionID: string) {
     let session
@@ -217,6 +217,15 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
   }
   const orchestrator = createOrchestrator(ctx, store, config, record => changed(Promise.resolve(record)), adapter, getConfig)
   scopeForSession = orchestrator.scopeForSession
+  const activityHooks: { dispose(): Promise<void> }[] = []
+  for (const name of ['execute.before', 'execute.after'] as const) {
+    const registered = await ctx.tool?.hook?.(name, input => { orchestrator.touch(input.sessionID) })
+    if (registered) activityHooks.push(registered)
+  }
+  for (const name of ['context', 'model.request', 'http.response'] as const) {
+    const registered = await ctx.session?.hook?.(name, input => { orchestrator.touch(input.sessionID) })
+    if (registered) activityHooks.push(registered)
+  }
   async function mutate(input: { recordID: string; expectedRevision: number; op: Op }) {
     store.limits((await getConfig()).limits)
     const key = [...pending].find(([key, request]) => request.action === approveAction && key.startsWith(`${input.recordID}@`))?.[0]
@@ -268,15 +277,58 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
         }, () => { if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn') })
         if (pending.get(key)?.token === token) {
           results.set(record.id, { revision: input.expectedRevision, outcome: 'approved', at: new Date().toISOString() })
-          if (autoStart && (await getConfig()).autoStart) {
-            try { await orchestrator.mutate(record.id, approved.revision, { type: 'start' }) }
-            catch (failure) { console.error('Relay approved plan could not auto-start; start manually after reviewing the current record', record.id, failure) }
+          if (autoStart) {
+            if ((await getConfig()).autoStart) {
+              try { await orchestrator.mutate(record.id, approved.revision, { type: 'start' }) }
+              catch (failure) {
+                const detail = summarizeError(failure)
+                console.error('Relay approved plan could not auto-start; start manually after reviewing the current record', record.id, failure)
+                orchestrator.notifyAlert(sessionID!, `autostart-failed:${record.id}@${approved.revision}`, `Relay auto-start failed: ${promptTitle(record.title)}`, [
+                  `Relay plan "${promptTitle(record.title)}" was approved, but auto-start failed${detail ? `: ${detail}` : '.'}`,
+                  'Options:',
+                  '- /relay-start to start work manually',
+                  '- /relay-validate-config to verify configured models and limits',
+                  '- /relay-status to inspect the current plan, or /relay-cancel to stop',
+                  'Notify the user clearly that the plan was approved but failed to auto-start, and list the options above. Wait for their instructions.',
+                ].join('\n'))
+              }
+            } else {
+              orchestrator.notifyAlert(sessionID!, `approved-manual:${record.id}@${approved.revision}`, `Relay plan approved: ${promptTitle(record.title)}`, [
+                `Relay plan "${promptTitle(record.title)}" was approved (autoStart is off). Work has not started yet.`,
+                'Options:',
+                '- /relay-start (or Start in the Relay panel) to begin work',
+                '- /relay-configure to enable autoStart for future runs',
+                '- /relay-status to review, or /relay-cancel to stop',
+                'Notify the user concisely that the plan is approved and waiting for /relay-start, and list the options above. Do not start work unless asked.',
+              ].join('\n'))
+            }
           }
         }
       } catch (failure) {
-        if (pending.get(key)?.token === token && failure instanceof StoreError && (failure.code === 'stale_revision' || failure.code === 'approval_denied' || failure.code === 'approval_withdrawn')) {
+        const isCurrent = pending.get(key)?.token === token
+        if (isCurrent && failure instanceof StoreError && (failure.code === 'stale_revision' || failure.code === 'approval_denied' || failure.code === 'approval_withdrawn')) {
           results.set(record.id, { revision: failure.code === 'stale_revision' ? failure.currentRevision ?? input.expectedRevision : input.expectedRevision, outcome: failure.code === 'stale_revision' ? 'stale' : failure.code === 'approval_withdrawn' ? 'withdrawn' : 'rejected', at: new Date().toISOString() })
-          if (failure.code === 'stale_revision') console.error('Relay plan changed; approval not recorded', key)
+          if (failure.code === 'stale_revision') {
+            console.error('Relay plan changed; approval not recorded', key)
+            orchestrator.notifyAlert(sessionID!, `approval-stale:${key}`, `Relay approval stale: ${promptTitle(record.title)}`, [
+              `Relay plan "${promptTitle(record.title)}" changed while approval was pending, so approval was not recorded.`,
+              'Options:',
+              '- /relay-status to review the updated plan',
+              '- /relay-approve to request approval for the latest revision',
+              '- /relay-cancel to stop this plan',
+              'Notify the user concisely that the plan changed during approval and needs re-approval, and list the options above.',
+            ].join('\n'))
+          }
+        } else if (isCurrent) {
+          const detail = summarizeError(failure)
+          orchestrator.notifyAlert(sessionID!, `approval-error:${key}`, `Relay approval error: ${promptTitle(record.title)}`, [
+            `Relay plan approval for "${promptTitle(record.title)}" failed unexpectedly${detail ? `: ${detail}` : '.'}`,
+            'Options:',
+            '- /relay-status to inspect the current plan',
+            '- /relay-approve to try approving again',
+            '- /relay-cancel to stop this plan',
+            'Notify the user clearly that plan approval failed unexpectedly and list the options above.',
+          ].join('\n'))
         }
         console.error('Relay approval settlement failed', key, failure)
       } finally {
@@ -288,6 +340,195 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
     void settle().catch(failure => console.error('Relay approval settlement failed', key, failure))
     return waiting
   }
+  async function requestSignOff(input: { recordID: string; expectedRevision: number; sessionID?: string }) {
+    const record = await store.get(input.recordID)
+    if (record.sessionID && input.sessionID && record.sessionID !== input.sessionID) throw new StoreError('invalid_op')
+    const sessionID = record.sessionID ?? input.sessionID
+    if (!sessionID) throw new StoreError('invalid_op')
+    await validateSession(sessionID)
+    const key = `signoff:${record.id}@${input.expectedRevision}`
+    if (pending.has(key)) throw new StoreError('approval_pending')
+    const token = randomUUID()
+    pending.set(key, { token, sessionID, resource: `${record.id}@${input.expectedRevision}`, action: signOffAction })
+    let entered!: () => void
+    let prompted = false
+    const ready = new Promise<void>(resolve => { entered = () => { prompted = true; resolve() } })
+    const work = (async () => {
+      try {
+        const signed = await store.signOff(record.id, input.expectedRevision, async () => {
+          entered()
+          if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
+          try { await ctx.permission.assert({ sessionID, action: signOffAction, resources: [`${record.id}@${input.expectedRevision}`], metadata: { recordID: record.id, title: promptTitle(record.title), taskCount: record.tasks.length, revision: input.expectedRevision } }) }
+          catch (failure) {
+            if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
+            if (failure && typeof failure === 'object' && '_tag' in failure && (failure._tag === 'Tool.Error' || failure._tag === 'Permission.DeclinedError')) throw new StoreError('approval_denied')
+            throw failure
+          }
+          if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
+        }, () => { if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn') })
+        await changed(Promise.resolve(signed))
+        orchestrator.notifyTransition(signed, 'completed')
+      } catch (failure) {
+        if (prompted && !(failure instanceof StoreError && failure.code === 'approval_withdrawn')) {
+          const denied = failure instanceof StoreError && failure.code === 'approval_denied'
+          const detail = denied ? 'Sign-off was denied; Relay is still running.' : `Sign-off could not complete${summarizeError(failure) ? `: ${summarizeError(failure)}` : '.'}`
+          orchestrator.notifyAlert(sessionID, `signoff-failed:${key}`, `Relay sign-off not completed: ${promptTitle(record.title)}`, [
+            `Relay "${promptTitle(record.title)}": ${detail}`,
+            'Options:',
+            '- /relay-signoff to request sign-off again',
+            '- /relay-audit to review verification evidence and findings',
+            '- /relay-status or /relay-cancel',
+            'Notify the user concisely with the sign-off status and options above.',
+          ].join('\n'))
+        }
+        throw failure
+      } finally {
+        if (pending.get(key)?.token === token) pending.delete(key)
+        try { await changed(store.get(record.id)) }
+        catch (failure) { console.error('Relay sign-off settlement notification failed', record.id, failure) }
+      }
+    })()
+    try { await Promise.race([ready, work]) }
+    catch (failure) {
+      void work.catch(() => {})
+      throw failure
+    }
+    void work.catch(failure => console.error('Relay sign-off settlement failed', key, failure))
+    return changed(Promise.resolve(record))
+  }
+  async function requestManual(input: { id: string; revision: number; taskID: string; checkID: string; note: string; sessionID?: string }) {
+    const record = await store.get(input.id)
+    if (record.sessionID && input.sessionID && record.sessionID !== input.sessionID) throw new StoreError('invalid_op')
+    const sessionID = record.sessionID ?? input.sessionID
+    if (!sessionID) throw new StoreError('invalid_op')
+    await validateSession(sessionID)
+    const key = `${input.id}@${input.revision}:${input.taskID}:${input.checkID}`
+    if (pending.has(key)) throw new StoreError('approval_pending')
+    const token = randomUUID()
+    pending.set(key, { token, sessionID, resource: key, action: verifyAction })
+    let entered!: () => void
+    let prompted = false
+    const ready = new Promise<void>(resolve => { entered = () => { prompted = true; resolve() } })
+    const work = (async () => {
+      try {
+        const updated = await changed(store.recordManual(input.id, input.revision, input.taskID, input.checkID, input.note, async () => {
+          entered()
+          if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
+          try { await ctx.permission.assert({ sessionID, action: verifyAction, resources: [key], metadata: { checkName: record.checks.find(check => check.id === input.checkID)?.name, taskTitle: record.tasks.find(task => task.id === input.taskID)?.title, note: input.note, revision: input.revision } }) }
+          catch (failure) {
+            if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
+            if (failure && typeof failure === 'object' && '_tag' in failure && (failure._tag === 'Tool.Error' || failure._tag === 'Permission.DeclinedError')) throw new StoreError('approval_denied')
+            throw failure
+          }
+          if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
+        }, () => { if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn') }))
+        const checkName = record.checks.find(check => check.id === input.checkID)?.name ?? input.checkID
+        const taskIdx = record.tasks.findIndex(task => task.id === input.taskID)
+        orchestrator.notifyAlert(sessionID, `manual-recorded:${updated.id}@${updated.revision}`, `Relay manual verification recorded: ${promptTitle(checkName)}`, [
+          `Manual verification recorded for "${promptTitle(checkName)}"${taskIdx >= 0 ? ` on task #${taskIdx + 1}` : ''}. Relay is still paused until you resume.`,
+          'Options:',
+          '- /relay-resume to continue Relay',
+          '- /relay-status to inspect the current state',
+          '- /relay-cancel to stop this plan',
+          'Notify the user concisely that manual verification was recorded and Relay is waiting for /relay-resume.',
+        ].join('\n'))
+      } catch (failure) {
+        if (prompted && !(failure instanceof StoreError && failure.code === 'approval_withdrawn')) {
+          const denied = failure instanceof StoreError && failure.code === 'approval_denied'
+          const detail = denied ? 'Manual verification approval was denied.' : `Manual verification could not be recorded${summarizeError(failure) ? `: ${summarizeError(failure)}` : '.'}`
+          orchestrator.notifyAlert(sessionID, `manual-failed:${key}`, `Relay manual verification not recorded: ${promptTitle(record.title)}`, [
+            `Relay "${promptTitle(record.title)}": ${detail}`,
+            'Options:',
+            '- /relay-manual-verify to try recording manual verification again',
+            '- /relay-remove-check if this check is no longer needed',
+            '- /relay-status or /relay-cancel',
+            'Notify the user concisely with the manual verification status and options above.',
+          ].join('\n'))
+        }
+        throw failure
+      } finally {
+        if (pending.get(key)?.token === token) pending.delete(key)
+        try { await changed(store.get(record.id)) }
+        catch (failure) { console.error('Relay manual verification settlement notification failed', record.id, failure) }
+      }
+    })()
+    try { await Promise.race([ready, work]) }
+    catch (failure) {
+      void work.catch(() => {})
+      throw failure
+    }
+    void work.catch(failure => console.error('Relay manual verification settlement failed', key, failure))
+    return changed(Promise.resolve(record))
+  }
+  async function createRecord(title: string, sessionID?: string) {
+    if (sessionID) await validateSession(sessionID)
+    return changed(store.create(title, sessionID))
+  }
+  async function exportRecord(recordID: string, write?: boolean) {
+    const record = await store.get(recordID)
+    if (record.location.projectID !== ctx.location.project.id || record.location.directory !== ctx.location.directory) throw new StoreError('invalid_op')
+    const id = record.id.slice(0, 8)
+    if (!/^[0-9a-f-]{8}$/.test(id)) throw new StoreError('invalid_op')
+    const name = `relay-${id}.md`
+    const markdown = auditMarkdown(record, await store.listRuns(record.id), await store.listEvidence(record.id))
+    if (write) {
+      try {
+        await mkdir(join(record.location.directory, '.relay', 'reports'), { recursive: true })
+        await writeFile(join(record.location.directory, '.relay', 'reports', name), markdown, 'utf8')
+      } catch (error) {
+        console.error('Relay report write failed', error)
+        const failure = new StoreError('invalid_op')
+        failure.message = 'Could not write report file.'
+        throw failure
+      }
+    }
+    return { name, markdown, ...(write ? { path: `.relay/reports/${name}` } : {}) }
+  }
+  async function runImageProbe(parentSessionID: string) {
+    if (!config.enableProbe) throw new StoreError('invalid_op')
+    await validateSession(parentSessionID)
+    const report = await validateConfig()
+    const reviewer = report.roles.find(role => role.role === 'reviewer')!
+    if (!reviewer.model || reviewer.errors.length) throw new StoreError('invalid_op')
+    const key = probeKey(reviewer.model)
+    const cached = await ctx.storage.get(key) as ProbeResult | undefined
+    if (cached) return report
+    if (imageProbes.has(key)) throw new StoreError('invalid_op')
+    imageProbes.add(key)
+    let sessionID = ''
+    let result: ProbeResult = { status: 'error', sessionID, answer: '', tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, at: new Date().toISOString() }
+    try {
+      const session = await ctx.session.create({ parentID: parentSessionID, title: 'Relay explicit image compatibility probe', model: reviewer.model,
+        location: { directory: ctx.location.directory }, permissions: [...[...EDIT_ACTIONS, 'shell', 'subagent', 'question', approveAction, signOffAction, verifyAction, 'relay.configure', ...plannerTools].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials] })
+      sessionID = session.id; result.sessionID = sessionID
+      probeSessions.add(sessionID)
+      // Fixed red PNG. No user files or environment details leave this probe.
+      await ctx.session.prompt({ sessionID, text: 'Identify the solid color in the attached image. Reply with only the color name. Do not use tools.', files: [{ uri: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', source: { type: 'inline' }, name: 'color.png' }] })
+      await ctx.session.wait({ sessionID })
+      const messages = await ctx.session.context({ sessionID })
+      const answer = messages.filter(message => message.type === 'assistant').flatMap(message => message.content.filter(part => part.type === 'text').map(part => part.text)).join(' ').trim()
+      if (!answer) throw new Error('No model answer was produced')
+      const info = await ctx.session.get({ sessionID })
+      result = { status: answer.replace(/\p{P}/gu, '').trim().toLowerCase() === 'red' ? 'verified' : 'failed', sessionID, answer: Array.from(answer).slice(0, 500).join(''), tokens: { input: info.tokens.input, output: info.tokens.output, reasoning: info.tokens.reasoning, cache: { read: info.tokens.cache.read, write: info.tokens.cache.write } }, at: new Date().toISOString() }
+    } catch (failure) {
+      console.error('Relay image probe failed', key, failure)
+      // Deliberately do not echo exception text: it can contain paths, headers or stacks.
+      result = { ...result, status: 'error', answer: sessionID ? 'The host could not complete the image probe. No vision verdict was recorded.' : 'The host could not create the image probe session.' }
+    }
+    finally { imageProbes.delete(key) }
+    if (result.status === 'error') imageErrors.set(key, result)
+    else { imageErrors.delete(key); await ctx.storage.set(key, result) }
+    return validateConfig()
+  }
+  async function withdrawRecord(record: RecordInfo) {
+    const key = [...pending.keys()].find(item => item.startsWith(`${record.id}@`) || item.startsWith(`signoff:${record.id}@`))
+    if (!key) {
+      const failure = new StoreError('invalid_op')
+      failure.message = 'No pending Relay approval to withdraw.'
+      throw failure
+    }
+    return withdraw(record, key)
+  }
   const tool = await ctx.tool.transform(editor => editor.add({ name: 'relay_report', description: 'Report the active Relay worker result exactly once. Does not approve or sign off.', input: reportSchema,
     execute: async (input, context) => {
       try { await orchestrator.report(context.sessionID, input); return { content: 'Relay report recorded. Checks are self-reported and unverified.' } }
@@ -297,66 +538,13 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
   registration = await ctx.rpc.register(RelayRpc, {
     exportReport: async (raw, { error }) => guarded(async () => {
       const input = raw as { recordID: string; write?: boolean }
-      const record = await store.get(input.recordID)
-      if (record.location.projectID !== ctx.location.project.id || record.location.directory !== ctx.location.directory) throw new StoreError('invalid_op')
-      const id = record.id.slice(0, 8)
-      if (!/^[0-9a-f-]{8}$/.test(id)) throw new StoreError('invalid_op')
-      const name = `relay-${id}.md`
-      const markdown = auditMarkdown(record, await store.listRuns(record.id), await store.listEvidence(record.id))
-      if (input.write) {
-        try {
-          await mkdir(join(record.location.directory, '.relay', 'reports'), { recursive: true })
-          await writeFile(join(record.location.directory, '.relay', 'reports', name), markdown, 'utf8')
-        } catch (error) {
-          console.error('Relay report write failed', error)
-          const failure = new StoreError('invalid_op')
-          failure.message = 'Could not write report file.'
-          throw failure
-        }
-      }
-      return { name, markdown, ...(input.write ? { path: `.relay/reports/${name}` } : {}) }
+      return exportRecord(input.recordID, input.write)
     }, error),
     validateConfig: async () => validateConfig(),
-    probeImage: async (raw, { error }) => guarded(async () => {
-      if (!config.enableProbe) throw new StoreError('invalid_op')
-      const input = raw as { parentSessionID: string }
-      await validateSession(input.parentSessionID)
-      const report = await validateConfig()
-      const reviewer = report.roles.find(role => role.role === 'reviewer')!
-      if (!reviewer.model || reviewer.errors.length) throw new StoreError('invalid_op')
-      const key = probeKey(reviewer.model)
-      const cached = await ctx.storage.get(key) as ProbeResult | undefined
-      if (cached) return report
-      if (imageProbes.has(key)) throw new StoreError('invalid_op')
-      imageProbes.add(key)
-      let sessionID = ''
-      let result: ProbeResult = { status: 'error', sessionID, answer: '', tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, at: new Date().toISOString() }
-      try {
-        const session = await ctx.session.create({ parentID: input.parentSessionID, title: 'Relay explicit image compatibility probe', model: reviewer.model,
-          location: { directory: ctx.location.directory }, permissions: [...['edit', 'write', 'shell', 'subagent', 'question', approveAction, signOffAction, verifyAction, 'relay.configure', ...plannerTools].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials] })
-        sessionID = session.id; result.sessionID = sessionID
-        probeSessions.add(sessionID)
-        // Fixed red PNG. No user files or environment details leave this probe.
-        await ctx.session.prompt({ sessionID, text: 'Identify the solid color in the attached image. Reply with only the color name. Do not use tools.', files: [{ uri: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', source: { type: 'inline' }, name: 'color.png' }] })
-        await ctx.session.wait({ sessionID })
-        const messages = await ctx.session.context({ sessionID })
-        const answer = messages.filter(message => message.type === 'assistant').flatMap(message => message.content.filter(part => part.type === 'text').map(part => part.text)).join(' ').trim()
-        if (!answer) throw new Error('No model answer was produced')
-        const info = await ctx.session.get({ sessionID })
-        result = { status: answer.replace(/\p{P}/gu, '').trim().toLowerCase() === 'red' ? 'verified' : 'failed', sessionID, answer: Array.from(answer).slice(0, 500).join(''), tokens: { input: info.tokens.input, output: info.tokens.output, reasoning: info.tokens.reasoning, cache: { read: info.tokens.cache.read, write: info.tokens.cache.write } }, at: new Date().toISOString() }
-      } catch (failure) {
-        console.error('Relay image probe failed', key, failure)
-        // Deliberately do not echo exception text: it can contain paths, headers or stacks.
-        result = { ...result, status: 'error', answer: sessionID ? 'The host could not complete the image probe. No vision verdict was recorded.' : 'The host could not create the image probe session.' }
-      }
-      finally { imageProbes.delete(key) }
-      if (result.status === 'error') imageErrors.set(key, result)
-      else { imageErrors.delete(key); await ctx.storage.set(key, result) }
-      return validateConfig()
-    }, error),
+    probeImage: async (raw, { error }) => guarded(async () => runImageProbe((raw as { parentSessionID: string }).parentSessionID), error),
     getSnapshot: async (raw, { error }) => guarded(async () => snapshot(await store.get((raw as { recordID: string }).recordID)), error),
     listRecords: async (_, { error }) => guarded(async () => (await store.list()).map(snapshot), error),
-    createRecord: async (raw, { error }) => guarded(async () => { const input = raw as { title: string; sessionID?: string }; if (input.sessionID) await validateSession(input.sessionID); return changed(store.create(input.title, input.sessionID)) }, error),
+    createRecord: async (raw, { error }) => guarded(async () => { const input = raw as { title: string; sessionID?: string }; return createRecord(input.title, input.sessionID) }, error),
     mutate: async (raw, { error }) => guarded(() => mutate(raw as { recordID: string; expectedRevision: number; op: Op }), error),
     listRuns: async (raw, { error }) => guarded(() => store.listRuns((raw as { recordID: string }).recordID), error),
     listEvidence: async (raw, { error }) => guarded(() => store.listEvidence((raw as { id: string }).id), error),
@@ -399,7 +587,7 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
       pending.set(key, { token, sessionID, resource: `${record.id}@${input.expectedRevision}`, action: signOffAction })
       await changed(Promise.resolve(record))
       try {
-        return await changed(store.signOff(record.id, input.expectedRevision, async () => {
+        const signed = await store.signOff(record.id, input.expectedRevision, async () => {
           if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
           signal?.throwIfAborted()
           try { await ctx.permission.assert({ sessionID, action: signOffAction, resources: [`${record.id}@${input.expectedRevision}`], metadata: { recordID: record.id, title: promptTitle(record.title), taskCount: record.tasks.length, revision: input.expectedRevision } }) }
@@ -409,7 +597,10 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
             throw failure
           }
           if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
-        }, () => { if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn') }))
+        }, () => { if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn') })
+        const result = await changed(Promise.resolve(signed))
+        orchestrator.notifyTransition(signed, 'completed')
+        return result
       } finally { if (pending.get(key)?.token === token) pending.delete(key); await changed(store.get(record.id)) }
     }, error),
     requestApproval: async (raw, { error }) => guarded(() => requestPlan(raw as { recordID: string; expectedRevision: number; kind: 'plan'; sessionID?: string }), error),
@@ -431,7 +622,7 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
       try {
       session = await ctx.session.create({ parentID: input.parentSessionID, title: 'Relay reviewer compatibility probe', model: input.model,
         location: { directory: ctx.location.directory }, permissions: [
-          ...['edit', 'write', 'shell', 'subagent', 'question', approveAction, signOffAction, verifyAction, 'relay.configure', ...plannerTools].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials,
+          ...[...EDIT_ACTIONS, 'shell', 'subagent', 'question', approveAction, signOffAction, verifyAction, 'relay.configure', ...plannerTools].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials,
         ] })
       } catch (failure) { probes.delete(input.parentSessionID); throw failure }
       probeSessions.add(session.id)
@@ -439,11 +630,23 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
       catch { throw new Error(`Probe session ${session.id} was created but could not be read. Inspect that session before retrying.`) }
     }, error),
   })
-  const command = await registerPlanner(ctx, { store, snapshot, changed, cancel: (record, cancelReason) => mutate({ recordID: record.id, expectedRevision: record.revision, op: { type: 'cancel', cancelReason } }), config: getConfig, configure, restore: restorePlanner, validateSession, cleanTitle: promptTitle, requestPlan, model: config.models.planner, explorer: config.models.explorer, isWorker: sessionID => orchestrator.isWorker(sessionID) || probeSessions.has(sessionID), pending: id => [...pending].some(([key, value]) => value.action === approveAction && key.startsWith(`${id}@`)) })
+  const command = await registerPlanner(ctx, {
+    store, snapshot, changed,
+    create: createRecord,
+    mutate: (record, op) => mutate({ recordID: record.id, expectedRevision: record.revision, op }),
+    cancel: (record, cancelReason) => mutate({ recordID: record.id, expectedRevision: record.revision, op: { type: 'cancel', ...(record.phase === 'draft' && cancelReason ? { cancelReason } : {}) } }),
+    withdraw: withdrawRecord,
+    signOff: (record, sessionID) => requestSignOff({ recordID: record.id, expectedRevision: record.revision, sessionID }),
+    recordManual: (record, taskID, checkID, note, sessionID) => requestManual({ id: record.id, revision: record.revision, taskID, checkID, note, sessionID }),
+    exportReport: exportRecord,
+    validateConfig,
+    probeImage: runImageProbe,
+    config: getConfig, configure, restore: restorePlanner, validateSession, cleanTitle: promptTitle, requestPlan, model: config.models.planner, explorer: config.models.explorer, isWorker: sessionID => orchestrator.isWorker(sessionID) || probeSessions.has(sessionID), pending: id => [...pending].some(([key, value]) => value.action === approveAction && key.startsWith(`${id}@`)),
+  })
   try { await orchestrator.reconcile() } catch (failure) { console.error('Relay startup reconciliation failed', failure) }
   try {
     for (const record of await store.list()) if (record.sessionID && ['completed', 'cancelled'].includes(record.phase) && await ctx.storage.get(`relay/lockdown/${record.sessionID}`)) await lockdown(record.sessionID, false)
   } catch (failure) { console.error('Relay lockdown reconciliation failed', failure) }
-  return async () => { await registration.dispose(); await hook.dispose(); await tool.dispose(); await command.dispose() }
+  return async () => { await registration.dispose(); await hook.dispose(); for (const active of activityHooks) await active.dispose(); await tool.dispose(); await command.dispose() }
 }
 export default Plugin.define({ id: 'opencode-relay-orchestration', setup })

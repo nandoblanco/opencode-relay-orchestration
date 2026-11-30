@@ -6,7 +6,7 @@ import { RelayRpc, type RelayApi } from './rpc.ts'
 import { phaseActions, isFinalTask, checkScope, type RecordInfo, type PhaseAction, type Owner, type RunInfo, type Evidence, type Check } from './model.ts'
 import { canRecordManual, checkView, evidenceView, evidenceTitle } from './view.ts'
 import { renderStatus, recordView, failureMessage, visibleError, approvalMessage, pendingMessage, signOffMessage, signOffError } from './view.ts'
-import { type ConfigReport, type RoleCheck } from './config.ts'
+import { formatTimeout, type ConfigReport, type RoleCheck } from './config.ts'
 import { auditSummary } from './report.ts'
 import { validateAllowedPaths } from './scope.ts'
 
@@ -304,7 +304,7 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
         const cfgNodes: any[] = [
           line('Role configuration', p.accent, TextAttributes.BOLD),
           ...(cfg.summary ? [line(cfg.summary, p.subtle)] : []),
-          line(`Limits: ${cfg.limits.maxRunningTasks} running tasks, ${cfg.limits.maxFixCycles} fix cycles`, p.subtle),
+          line(`Limits: ${cfg.limits.maxRunningTasks} running tasks, ${cfg.limits.maxFixCycles} fix cycles${cfg.reviewMode ? ` · Review: ${cfg.reviewMode}` : ''} · Timeout: ${formatTimeout(cfg.limits.workerTimeoutMs)}`, p.subtle),
           ...cfg.roles.map(role => roleRow(role, p)),
           ...cfg.errors.map(issue => line(issue, p.err)),
         ]
@@ -345,8 +345,8 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
       try { const report = await api().exportReport({ recordID: current.id, write: true }, options()); ctx.ui.toast.show({ message: `Report written: ${report.path!}`, variant: 'success' }) }
       catch (failure) { ctx.ui.toast.show({ message: failureMessage(failure) === 'Could not write report file.' ? 'Could not write report file.' : 'Could not export Relay report.', variant: 'error' }) }
     } },
-    { id: 'relay-add-check', title: 'Add relay check', description: 'Add a verification check in draft.', enabled: () => record()?.phase === 'draft', palette: true, slash: { name: 'relay-add-check' }, run: async () => {
-      const current = record(); if (!current || current.phase !== 'draft') return
+    { id: 'relay-add-check', title: 'Add relay check', description: 'Add a verification check in draft or interrupted phase.', enabled: () => ['draft', 'interrupted'].includes(record()?.phase ?? ''), palette: true, slash: { name: 'relay-add-check' }, run: async () => {
+      const current = record(); if (!current || !['draft', 'interrupted'].includes(current.phase)) return
       const name = await ctx.ui.dialog.prompt({ title: 'Check name' }); if (!name?.trim()) return
       const command = await ctx.ui.dialog.prompt({ title: 'Check command' }); if (!command?.trim()) return
       const adapter = await ctx.ui.dialog.prompt({ title: 'Adapter: command or playwright' }); if (!adapter) return
@@ -357,8 +357,8 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
       if (!['command', 'playwright'].includes(adapter) || !['automated-required', 'manual-allowed', 'not-applicable'].includes(policy) || !['task', 'final'].includes(scope) || policy === 'not-applicable' && !reason?.trim()) { ctx.ui.toast.show({ message: 'Choose a listed adapter, policy and scope (task or final), with a reason when not applicable.', variant: 'error' }); return }
       await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'addCheck', check: { id: crypto.randomUUID(), name: name.trim(), command: command.trim(), adapter: adapter as Check['adapter'], policy: policy as Check['policy'], ...(scope === 'final' ? { scope: 'final' } : {}), ...(reason ? { reason: reason.trim() } : {}) } } }, options()))
     } },
-    { id: 'relay-remove-check', title: 'Remove relay check', description: 'Remove a verification check in draft.', enabled: () => record()?.phase === 'draft', palette: true, slash: { name: 'relay-remove-check' }, run: async () => {
-      const current = record(); if (!current || current.phase !== 'draft') return
+    { id: 'relay-remove-check', title: 'Remove relay check', description: 'Remove a verification check in draft or interrupted phase.', enabled: () => ['draft', 'interrupted'].includes(record()?.phase ?? ''), palette: true, slash: { name: 'relay-remove-check' }, run: async () => {
+      const current = record(); if (!current || !['draft', 'interrupted'].includes(current.phase)) return
       const number = await ctx.ui.dialog.prompt({ title: 'Check number', description: current.checks.map((check, index) => `${index + 1}: ${check.name}`).join('\n') })
       const check = current.checks[Number(number) - 1]; if (!number || !check) return
       await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'removeCheck', checkID: check.id } }, options()))
@@ -393,6 +393,39 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
       if (action === 'interrupt' && !reason?.trim()) return
       await run(() => action === 'complete' ? api().signOff({ recordID: current.id, expectedRevision: current.revision, sessionID: sessionID() }, options()) : api().mutate({ recordID: current.id, expectedRevision: current.revision, op: action === 'interrupt' ? { type: action, reason: reason!.trim() } : { type: action } }, options()))
     } })),
+    { id: 'relay-retry', title: 'Retry blocked relay tasks', description: 'Unblock blocked task(s), reset fix cycles, and resume Relay.', enabled: () => recordView(record()).canRetry, palette: true, slash: { name: 'relay-retry' }, run: async () => {
+      const current = record()
+      if (!current || !recordView(current).canRetry) { ctx.ui.toast.show({ message: 'No blocked tasks can be retried right now.', variant: 'error' }); return }
+      const blocked = current.tasks.map((task, index) => ({ task, number: index + 1 })).filter(item => item.task.status === 'blocked')
+      let taskID: string | undefined
+      if (blocked.length > 1) {
+        const answer = await ctx.ui.dialog.prompt({ title: 'Task number or "all"', description: blocked.map(item => `${item.number}: ${item.task.title}`).join('\n') })
+        if (!answer?.trim()) return
+        const query = answer.trim().toLowerCase()
+        if (query !== 'all') {
+          const selected = /^\d+$/.test(query) ? blocked.find(item => item.number === Number(query)) : undefined
+          if (!selected) { ctx.ui.toast.show({ message: 'Choose a blocked task number or "all".', variant: 'error' }); return }
+          taskID = selected.task.id
+        }
+      }
+      const hint = await ctx.ui.dialog.prompt({ title: 'Retry hint for builder (optional, blank for none)' })
+      if (hint === undefined || hint === null) return
+      await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'retryTasks', ...(taskID ? { taskID } : {}), ...(hint.trim() ? { hint: hint.trim() } : {}) } }, options()))
+    } },
+    { id: 'relay-set-task-scope', title: 'Set relay task scope', description: 'Update or clear allowedPaths on a task (draft/approved/interrupted).', enabled: () => recordView(record()).canAdd, palette: true, slash: { name: 'relay-set-task-scope' }, run: async () => {
+      const current = record(); if (!current || !recordView(current).canAdd) return
+      const taskNumber = await ctx.ui.dialog.prompt({ title: 'Task number', description: current.tasks.map((task, index) => `${index + 1}: ${task.title}${task.allowedPaths?.length ? ` (${task.allowedPaths.join(', ')})` : ''}`).join('\n') })
+      if (!taskNumber) return
+      const task = current.tasks[Number(taskNumber) - 1]
+      if (!task) { ctx.ui.toast.show({ message: 'Choose a valid task number.', variant: 'error' }); return }
+      const rawScope = await ctx.ui.dialog.prompt({ title: 'Allowed paths (comma-separated, or "clear" for unrestricted)' })
+      if (rawScope === undefined || rawScope === null || !rawScope.trim()) return
+      const clear = /^(clear|none|\*)$/i.test(rawScope.trim())
+      const entries = clear ? [] : rawScope.split(',').map(item => item.trim()).filter(Boolean)
+      const scoped = entries.length ? validateAllowedPaths(entries) : { ok: true as const, paths: undefined }
+      if (!scoped.ok) { ctx.ui.toast.show({ message: scoped.message, variant: 'error' }); return }
+      await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'updateTaskScope', taskID: task.id, ...(scoped.paths ? { allowedPaths: scoped.paths } : {}) } }, options()))
+    } },
     { id: 'relay-assign-task', title: 'Assign relay task owner', description: 'Assign a role and optional session to a task.', enabled: () => recordView(record()).canEdit, palette: true, slash: { name: 'relay-assign-task' }, run: async () => {
       const current = record(); if (!current || !recordView(current).canEdit) return
       const taskNumber = await ctx.ui.dialog.prompt({ title: 'Task number', description: current.tasks.map((task, index) => `${index + 1}: ${task.title}`).join('\n') })

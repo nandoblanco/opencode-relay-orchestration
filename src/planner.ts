@@ -2,13 +2,48 @@ import type { Plugin } from '@opencode/plugin'
 import { Tool } from '@opencode/schema/tool'
 import { randomUUID } from 'node:crypto'
 import { createStore, StoreError, validateCheck } from './store.ts'
-import type { Check, RecordInfo, Op } from './model.ts'
-import { renderStatus, pendingMessage, approvalMessage, failureMessage } from './view.ts'
-import { validateAllowedPaths } from './scope.ts'
-import { candidates, configSummary, effectiveConfig, validateSettings, roles, type EffectiveConfig, type ConfigInput, type ModelRef } from './config.ts'
-import { workerApiDenials } from './orchestrator.ts'
+import { statuses, type Check, type RecordInfo, type Op, type Owner, type Status } from './model.ts'
+import { renderStatus, pendingMessage, approvalMessage, failureMessage, canRecordManual } from './view.ts'
+import { auditSummary } from './report.ts'
+import { EDIT_ACTIONS, validateAllowedPaths } from './scope.ts'
+import { candidates, configSummary, effectiveConfig, formatTimeout, validateSettings, roles, type EffectiveConfig, type ConfigInput, type ConfigReport, type ModelRef } from './config.ts'
+import { workerApiDenials, MAX_REVIEW_SCREENSHOTS, MAX_REVIEW_SCREENSHOT_BYTES } from './orchestrator.ts'
+import { MAX_SCREENSHOT_COUNT, MAX_SCREENSHOT_BYTES } from './verify.ts'
 
 export const plannerTools = ['relay_plan_add', 'relay_plan_submit', 'relay_plan_cancel', 'relay_status', 'relay_explore', 'relay_config_set']
+export const relayCommands = [
+  { name: 'relay', description: 'Brainstorm and plan a Relay task for human approval.' },
+  { name: 'relay-configure', description: 'Choose Relay models and settings, then request human confirmation.' },
+  { name: 'relay-status', description: 'Show this session’s Relay record, configuration, tasks, and approvals.' },
+  { name: 'relay-new', description: 'Create a draft Relay record without starting work. Usage: /relay-new <title>' },
+  { name: 'relay-approve', description: 'Request human plan approval for this session’s draft Relay record.' },
+  { name: 'relay-withdraw', description: 'Withdraw the pending Relay approval or sign-off request.' },
+  { name: 'relay-start', description: 'Start execution of an approved Relay record.' },
+  { name: 'relay-interrupt', description: 'Interrupt a running Relay record. Usage: /relay-interrupt <reason>' },
+  { name: 'relay-resume', description: 'Resume an interrupted Relay record (auto-retries blocked tasks when none are pending).' },
+  { name: 'relay-retry', description: 'Unblock blocked task(s), reset fix cycles, and resume Relay. Usage: /relay-retry [task# | all] [hint]' },
+  { name: 'relay-cancel', description: 'Cancel the active Relay record. Usage: /relay-cancel [reason]' },
+  { name: 'relay-signoff', description: 'Request human sign-off once all tasks are completed and verified.' },
+  { name: 'relay-add-task', description: 'Add a pending task to the Relay record. Usage: /relay-add-task <title> [| path1, path2]' },
+  { name: 'relay-set-task-scope', description: 'Update or clear a task’s allowedPaths. Usage: /relay-set-task-scope <task#> <path1, path2 | clear>' },
+  { name: 'relay-set-task-status', description: 'Set a task status when not running. Usage: /relay-set-task-status <task#> <status>' },
+  { name: 'relay-assign-task', description: 'Assign a task owner role when not running. Usage: /relay-assign-task <task#> <planner|builder|reviewer> [sessionID]' },
+  { name: 'relay-add-check', description: 'Add a verification check (draft or interrupted). Usage: /relay-add-check <name> | <command> | <command|playwright> | <automated-required|manual-allowed|not-applicable> [| <task|final>] [| <reason>]' },
+  { name: 'relay-remove-check', description: 'Remove a verification check (draft or interrupted). Usage: /relay-remove-check <check# or name>' },
+  { name: 'relay-manual-verify', description: 'Request permission to record manual verification. Usage: /relay-manual-verify [<choice#> |] <note>' },
+  { name: 'relay-audit', description: 'Show audit summaries for Relay records in this session.' },
+  { name: 'relay-export', description: 'Export the current Relay record report to .relay/reports/.' },
+  { name: 'relay-validate-config', description: 'Validate configured Relay role models, capabilities, and limits.' },
+  { name: 'relay-probe-image', description: 'Explicitly probe the configured reviewer model image input.' },
+] as const
+export type RelayCommandName = (typeof relayCommands)[number]['name']
+export type PlainRelayCommand = { name: RelayCommandName; args: string }
+const commandNames = new Set<string>(relayCommands.map(command => command.name))
+export function parsePlainRelayCommand(text: string): PlainRelayCommand | undefined {
+  const match = text.trimStart().match(/^\/([a-z-]+)(?:(?:\s+)([\s\S]*))?$/)
+  if (!match || !commandNames.has(match[1])) return undefined
+  return { name: match[1] as RelayCommandName, args: match[2] ?? '' }
+}
 type Planner = {
   store: ReturnType<typeof createStore>
   snapshot(record: RecordInfo): RecordInfo
@@ -22,7 +57,15 @@ type Planner = {
   restore?(record: RecordInfo): Promise<RecordInfo>
   config?(): Promise<EffectiveConfig>
   configure?(input: ConfigInput, sessionID: string): Promise<string>
+  create?(title: string, sessionID?: string): Promise<RecordInfo>
+  mutate?(record: RecordInfo, op: Op): Promise<RecordInfo>
   cancel?(record: RecordInfo, reason: string): Promise<RecordInfo>
+  withdraw?(record: RecordInfo): Promise<RecordInfo>
+  signOff?(record: RecordInfo, sessionID: string): Promise<RecordInfo>
+  recordManual?(record: RecordInfo, taskID: string, checkID: string, note: string, sessionID: string): Promise<RecordInfo>
+  exportReport?(recordID: string, write?: boolean): Promise<{ name: string; markdown: string; path?: string }>
+  validateConfig?(): Promise<ConfigReport>
+  probeImage?(parentSessionID: string): Promise<ConfigReport>
   requestPlan(input: { recordID: string; expectedRevision: number; kind: 'plan'; sessionID?: string }, autoStart: boolean): Promise<RecordInfo>
 }
 export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
@@ -46,57 +89,399 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
       throw failure
     }
   }
-  const command = await ctx.command.transform(editor => editor.add({ name: 'relay', description: 'Brainstorm and plan a Relay task for human approval.', execute: async input => {
-    permitted(input.sessionID)
-    if (creating.has(input.sessionID)) throw new Tool.Error({ message: 'A Relay record is already being created for this session.' })
-    creating.add(input.sessionID)
+  async function formatStatus(record: RecordInfo) {
+    const config = await planner.config?.()
+    return [config ? [configSummary(config), ...roles.map(role => `${role}: ${config.models[role] ? `${config.models[role]!.providerID}/${config.models[role]!.id}${config.models[role]!.variant ? ` (${config.models[role]!.variant})` : ''}` : 'not configured'}`)].join('\n') : '', renderStatus(planner.snapshot(record), await planner.store.listRuns(record.id), await planner.store.listEvidence(record.id)), pendingMessage(planner.snapshot(record)), approvalMessage(planner.snapshot(record))].filter(Boolean).join('\n\n')
+  }
+  async function startRelayDraft(sessionID: string, rawText: string) {
+    permitted(sessionID)
+    if (creating.has(sessionID)) throw new Tool.Error({ message: 'A Relay record is already being created for this session.' })
+    creating.add(sessionID)
     try {
-      await planner.validateSession(input.sessionID)
-      if ((await planner.store.list()).some(record => record.sessionID === input.sessionID && !['completed', 'cancelled'].includes(record.phase))) throw new Tool.Error({ message: 'This session already owns an active Relay record. Finish or cancel it before running /relay again.' })
-      const title = planner.cleanTitle(input.prompt.text, 500)
+      await planner.validateSession(sessionID)
+      if ((await planner.store.list()).some(record => record.sessionID === sessionID && !['completed', 'cancelled'].includes(record.phase))) throw new Tool.Error({ message: 'This session already owns an active Relay record. Finish or cancel it before running /relay again.' })
+      const title = planner.cleanTitle(rawText, 500)
       if (!title) throw new Tool.Error({ message: 'Use /relay <task> with a nonempty task description.' })
       const base = effectiveConfig(ctx.options)
       const configured = planner.config ? await planner.config() : { ...base, models: { ...base.models, ...(planner.model ? { planner: planner.model } : {}), ...(planner.explorer ? { explorer: planner.explorer } : {}) } }
       const missing = (['builder', 'reviewer'] as const).filter(role => !configured.models[role])
       if (missing.length) throw new Tool.Error({ message: `Relay models are not configured for: ${missing.join(', ')}. Run /relay-configure before running /relay.` })
-      const session = await ctx.session.get({ sessionID: input.sessionID })
+      const session = await ctx.session.get({ sessionID })
       const plannerModel = configured ? configured.models.planner : planner.model
       let model = session.model
       let switched = false
       if (plannerModel && session.model) try {
-        await ctx.session.switchModel({ sessionID: input.sessionID, model: plannerModel })
+        await ctx.session.switchModel({ sessionID, model: plannerModel })
         model = plannerModel; switched = true
       } catch (failure) { console.error('Relay planner model switch failed; using session model', failure) }
       let record
-      try { record = await planner.changed(planner.store.create(title, input.sessionID, { ...(session.model ? { previousModel: session.model } : {}), ...(model ? { model } : {}), tokensAtStart: { input: session.tokens.input, output: session.tokens.output, reasoning: session.tokens.reasoning, cache: { read: session.tokens.cache.read, write: session.tokens.cache.write } }, ...(!switched ? { restoredAt: new Date().toISOString() } : {}) })) }
+      try { record = await planner.changed(planner.store.create(title, sessionID, { ...(session.model ? { previousModel: session.model } : {}), ...(model ? { model } : {}), tokensAtStart: { input: session.tokens.input, output: session.tokens.output, reasoning: session.tokens.reasoning, cache: { read: session.tokens.cache.read, write: session.tokens.cache.write } }, ...(!switched ? { restoredAt: new Date().toISOString() } : {}) })) }
       catch (failure) {
-        if (switched && session.model) try { await ctx.session.switchModel({ sessionID: input.sessionID, model: session.model }) } catch (restoreFailure) { console.error('Relay planner model restore after create failure failed', restoreFailure) }
+        if (switched && session.model) try { await ctx.session.switchModel({ sessionID, model: session.model }) } catch (restoreFailure) { console.error('Relay planner model restore after create failure failed', restoreFailure) }
         throw failure
       }
       const exploreGuide = configured.models.explorer && configured.explorer !== false ? 'Call relay_explore for codebase questions before adding tasks. Read files directly only when the path is already known. ' : ''
       const autoStartGuide = configured.autoStart === false ? 'Approval saves the plan without starting work. Work starts only when the user chooses Start in the panel or TUI.' : 'Approval will start the approved tasks automatically; rejection or withdrawal will not.'
-      const planBody = `For UI changes, require each Playwright check to capture every effective width: ${configured.widths.join(', ')}. Verification checks default to scope "task" (run after every task); set scope: "final" for checks that should run once on the final task before sign-off (for example, when splitting UI edits from test/verification updates or running an expensive full suite). Keep task-scoped checks green after every task. Do not edit files, execute implementation commands, delegate, approve, sign off, or start work yourself. Use relay_plan_add to add concrete tasks (strings or {title, allowedPaths} with repo-relative paths/globs to restrict builder file edits) and verification checks (name, command, adapter, policy, optional scope "task"|"final", reason/screenshotDir when needed). Then call relay_plan_submit exactly once to request human approval. Only the user approves in the host permission prompt. ${autoStartGuide} Use relay_status to inspect the current record. Stop after submitting and tell the user approval is pending.`
+      const planBody = `Keep tasks small and focused (1 focused concern / 1-2 files per task when practical, targeting ~5-10 minutes of builder work) with repo-relative allowedPaths, and state explicit non-goals and scope boundaries on heuristic, parser, or checker tasks so reviewers enforce the intended ceiling. Never bundle an entire multi-feature milestone or phase into one task: split large milestones into atomic sequential tasks (for example, schema/data layer -> server/API logic -> UI view -> integration/tests) unless the user explicitly asks for coarse milestone-sized tasks. For UI changes, default saved Playwright screenshots strictly to the configured effective widths (${configured.widths.join(', ')}) unless the user explicitly asks for additional screenshot widths. Separate viewport assertions from saved screenshots: verification scripts may assert layout, overflow, and contrast across any extra widths or themes, but default saved PNGs across all Playwright checks in a plan must stay comfortably under Relay screenshot caps (max ${MAX_SCREENSHOT_COUNT} PNGs / ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB per check, ${MAX_REVIEW_SCREENSHOTS} PNGs / ${Math.round(MAX_REVIEW_SCREENSHOT_BYTES / (1024 * 1024))} MiB combined per review) by saving representative changed-view screenshots and keeping full per-script width x theme galleries opt-in via --matrix or --all. Never write task descriptions that demand a default screenshot matrix whose total PNG count would exceed ${MAX_SCREENSHOT_COUNT} per check or ${MAX_REVIEW_SCREENSHOTS} combined across a review. Verification checks default to scope "task" (run after every task); set scope: "final" for checks that should run once on the final task before sign-off (for example, when splitting UI edits from test/verification updates or running an expensive full suite). Set preflight: true only on task-scoped read-only precondition/invariant checks that must already pass before build 1 (omit preflight for test-first tasks where tests start red). Keep task-scoped checks green after every task. Do not edit files, execute implementation commands, delegate, approve, sign off, or start work yourself. Use relay_plan_add to add concrete tasks (strings or {title, allowedPaths} with repo-relative paths/globs to restrict builder file edits) and verification checks (name, command, adapter, policy, optional scope "task"|"final", optional preflight boolean for task-scoped checks, reason/screenshotDir when needed). Then call relay_plan_submit exactly once to request human approval. Only the user approves in the host permission prompt. ${autoStartGuide} Use relay_status to inspect the current record. Stop after submitting and tell the user approval is pending.`
       const plannerPrompt = configured.brainstormFirst !== false
-        ? `Brainstorm and plan the following task using Relay record ${record.id}:\n${input.prompt.text}\n\nYou are the planner. Follow these two phases strictly in order:\n\nPHASE 1: BRAINSTORM FIRST (REQUIRED BEFORE ANY PLAN TOOLS)\n- Do NOT call relay_plan_add or relay_plan_submit yet.\n- Explore read-only as needed. ${exploreGuide}If exploration shows the request is already satisfied, do not submit; call relay_plan_cancel with a reason and tell the user.\n- Brainstorm with the user before drafting any tasks: surface key assumptions, present 2-3 distinct approaches with concrete tradeoffs, risks, and non-goals, state your recommendation, and call the question tool to align on direction, scope, and acceptance criteria (include a "Skip brainstorming and draft now" option so the user can fast-track if they choose).\n- If the user already supplied a concrete plan or explicitly asks to skip brainstorming, do not invent competing approaches or rewrite their plan; only flag concrete risks or gaps and ask one confirmation question ("Draft as-is" vs "Adjust plan").\n- Wait for the user's answer before drafting. Run follow-up brainstorm questions if the goal is still unclear. If the user decides not to build, call relay_plan_cancel with a reason.\n\nPHASE 2: DRAFT AND SUBMIT PLAN (ONLY AFTER USER CONFIRMS DIRECTION)\n${planBody}`
-        : `Plan the following task using Relay record ${record.id}:\n${input.prompt.text}\n\nYou are the planner. Explore read-only as needed. ${exploreGuide}If exploration shows the request is already satisfied, do not submit; call relay_plan_cancel with a reason and tell the user. If requirements, scope, or acceptance criteria are ambiguous, conflicting, or high-risk, call the question tool to clarify with the user before calling relay_plan_submit; otherwise draft and submit directly. ${planBody}`
-      try { await ctx.session.prompt({ sessionID: input.sessionID, delivery: input.delivery, text: plannerPrompt,
-        ...(input.prompt.files ? { files: input.prompt.files } : {}), ...(input.prompt.agents ? { agents: input.prompt.agents } : {}), ...(input.prompt.skills ? { skills: input.prompt.skills } : {}) }) }
-      catch (failure) {
-        await planner.restore?.(record)
-        console.error('Relay planner prompt failed', record.id, failure)
-        throw new Tool.Error({ message: 'Could not start the Relay planner. The draft was retained and model restoration was attempted. Cancel the draft before retrying /relay.' })
-      }
-    } finally { creating.delete(input.sessionID) }
-  } }))
-  const configure = await ctx.command.transform(editor => editor.add({ name: 'relay-configure', description: 'Choose Relay models and settings, then request human confirmation.', execute: async input => {
-    permitted(input.sessionID)
-    await planner.validateSession(input.sessionID)
+        ? `Brainstorm and plan the following task using Relay record ${record.id}:\n${rawText}\n\nYou are the planner. Follow these two phases strictly in order:\n\nPHASE 1: BRAINSTORM FIRST (REQUIRED BEFORE ANY PLAN TOOLS)\n- Do NOT call relay_plan_add or relay_plan_submit yet.\n- Explore read-only as needed. ${exploreGuide}If exploration shows the request is already satisfied, do not submit; call relay_plan_cancel with a reason and tell the user.\n- Brainstorm with the user before drafting any tasks: surface key assumptions, present 2-3 distinct approaches with concrete tradeoffs, risks, and non-goals, state your recommendation, and call the question tool to align on direction, scope, and acceptance criteria (include a "Skip brainstorming and draft now" option so the user can fast-track if they choose).\n- If the user already supplied a concrete plan or explicitly asks to skip brainstorming, do not invent competing approaches or rewrite their plan; only flag concrete risks or gaps (such as oversized milestones that should be split into smaller atomic tasks) and ask one confirmation question ("Draft as-is" vs "Adjust plan").\n- Wait for the user's answer before drafting. Run follow-up brainstorm questions if the goal is still unclear. If the user decides not to build, call relay_plan_cancel with a reason.\n\nPHASE 2: DRAFT AND SUBMIT PLAN (ONLY AFTER USER CONFIRMS DIRECTION)\n${planBody}`
+        : `Plan the following task using Relay record ${record.id}:\n${rawText}\n\nYou are the planner. Explore read-only as needed. ${exploreGuide}If exploration shows the request is already satisfied, do not submit; call relay_plan_cancel with a reason and tell the user. If requirements, scope, or acceptance criteria are ambiguous, conflicting, or high-risk, call the question tool to clarify with the user before calling relay_plan_submit; otherwise draft and submit directly. ${planBody}`
+      return { record, plannerPrompt }
+    } finally { creating.delete(sessionID) }
+  }
+  async function buildConfigurePrompt(sessionID: string) {
+    permitted(sessionID)
+    await planner.validateSession(sessionID)
     const models = (await ctx.model.list({})).data
     const config = await planner.config!()
     const available = candidates(models, 'planner')
     const table = available.map(model => `${model.providerID}/${model.id} | ${model.name} | context ${model.context} | variants ${model.variants.join(', ') || 'none'} | image ${model.input.includes('image') ? 'yes' : 'no'} | status ${model.status}`).join('\n') || '(none)'
-    await ctx.session.prompt({ sessionID: input.sessionID, delivery: input.delivery, text: `Configure Relay for this user. Current effective settings: ${configSummary(config)}\nCurrent models: ${JSON.stringify(config.models)}\n\nAvailable models\n${table}\nReviewer requires image yes.${available.some(model => model.input.includes('image')) ? '' : ' No image-capable models are available for reviewer.'}\n\nCall the question tool once with all 10 questions batched together in its questions array (4 jobs + 6 settings). First 4 questions: planner, builder, reviewer (image yes only), explorer, in that order. Each job offers the top 3 candidates you recommend from the table, recommendation first marked (Recommended), allowing the automatic write-in. Next 6 questions: fix cycle limit 0-5, screenshot widths (1-4 integers 320-3840), auto-start after approval yes/no, parallel tasks 1-4, explorer on/off, brainstorm before drafting on/off. Ranking is your judgment, not a plugin ranking. Ask the user, never answer for them. Finally call relay_config_set exactly once with the answers. Only the user may Allow the relay.configure prompt. Do not use shell or opencode api to answer permissions. Do not modify files or global configuration.` })
-  } }))
+    return `Configure Relay for this user. Current effective settings: ${configSummary(config)}\nCurrent models: ${JSON.stringify(config.models)}\n\nAvailable models\n${table}\nReviewer requires image yes.${available.some(model => model.input.includes('image')) ? '' : ' No image-capable models are available for reviewer.'}\n\nCall the question tool once with all 12 questions batched together in its questions array (4 jobs + 8 settings). First 4 questions: planner, builder, reviewer (image yes only), explorer, in that order. Each job offers the top 3 candidates you recommend from the table, recommendation first marked (Recommended), allowing the automatic write-in. Next 8 questions: fix cycle limit 0-5, screenshot widths (offer "1280, 390 (Recommended)", "1440, 1280, 390", "1440, 390", allowing the automatic write-in for 1-4 integers 320-3840; default [1280, 390]), auto-start after approval yes/no, parallel tasks 1-4, explorer on/off, brainstorm before drafting on/off, review mode (pragmatic/strict, default pragmatic), worker inactivity timeout in minutes (1-60, default 30; resets on tool/model activity; save as limits.workerTimeoutMs in milliseconds). Ranking is your judgment, not a plugin ranking. Ask the user, never answer for them. Finally call relay_config_set exactly once with the answers. Only the user may Allow the relay.configure prompt. Do not use shell or opencode api to answer permissions. Do not modify files or global configuration.`
+  }
+  function formatConfigReport(report: ConfigReport) {
+    return [
+      report.summary || '',
+      `Limits: ${report.limits.maxRunningTasks} running tasks, ${report.limits.maxFixCycles} fix cycles${report.reviewMode ? ` · Review mode: ${report.reviewMode}` : ''} · Worker timeout: ${formatTimeout(report.limits.workerTimeoutMs)}`,
+      ...report.roles.map(role => {
+        const model = role.model ? `${role.model.providerID}/${role.model.id}${role.model.variant ? ` (${role.model.variant})` : ''}` : 'not configured'
+        const details = [`image: ${role.image}`, ...(role.errors.length ? [`errors: ${role.errors.join('; ')}`] : [])]
+        const probe = role.probe ? `\n  probe ${role.probe.status}: ${role.probe.answer}` : ''
+        return `${role.role}: ${model} [${details.join(', ')}]${probe}`
+      }),
+      ...(report.errors.length ? [`Config errors: ${report.errors.join('; ')}`] : []),
+    ].filter(Boolean).join('\n')
+  }
+  async function runPlainAction(work: () => Promise<string>) {
+    try { return await work() }
+    catch (failure) {
+      if (failure instanceof StoreError) throw new Tool.Error({ message: failure.message && failure.message !== failure.code ? failure.message : failureMessage({ type: failure.code, message: failure.message }) })
+      throw failure
+    }
+  }
+  async function executeRelayCommand(name: RelayCommandName, sessionID: string, args: string): Promise<{ text: string; record?: RecordInfo }> {
+    permitted(sessionID)
+    if (name === 'relay') {
+      const { record, plannerPrompt } = await startRelayDraft(sessionID, args)
+      return { text: plannerPrompt, record }
+    }
+    if (name === 'relay-configure') return { text: await buildConfigurePrompt(sessionID) }
+    if (name === 'relay-status') {
+      const text = await runPlainAction(async () => {
+        await planner.validateSession(sessionID)
+        const records = (await planner.store.list()).filter(record => record.sessionID === sessionID).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        const record = records.find(item => !['completed', 'cancelled'].includes(item.phase)) ?? records[0]
+        if (record) return formatStatus(record)
+        const config = await planner.config?.()
+        return [config ? [configSummary(config), ...roles.map(role => `${role}: ${config.models[role] ? `${config.models[role]!.providerID}/${config.models[role]!.id}${config.models[role]!.variant ? ` (${config.models[role]!.variant})` : ''}` : 'not configured'}`)].join('\n') : '', 'No active Relay record belongs to this session. Run /relay <task> first.'].filter(Boolean).join('\n\n')
+      })
+      return { text: `Relay command /relay-status was executed by the user. Reply concisely with the exact status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-new') {
+      const text = await runPlainAction(async () => {
+        const title = planner.cleanTitle(args, 200)
+        if (!title) throw new Tool.Error({ message: 'Usage: /relay-new <title>' })
+        if (!planner.create) throw new StoreError('invalid_op')
+        return formatStatus(await planner.create(title, sessionID))
+      })
+      return { text: `Relay command /relay-new succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-approve') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!record.tasks.length) throw new Tool.Error({ message: 'Add at least one task before requesting plan approval.' })
+        const waiting = await planner.requestPlan({ recordID: record.id, expectedRevision: record.revision, kind: 'plan', sessionID }, false)
+        return `${pendingMessage(waiting)}\n\n${await formatStatus(waiting)}`
+      })
+      return { text: `Relay command /relay-approve opened the plan approval prompt. Tell the user concisely to approve the relay.approve permission prompt, then run /relay-start when ready. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-withdraw') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.withdraw) throw new StoreError('invalid_op')
+        return formatStatus(await planner.withdraw(record))
+      })
+      return { text: `Relay command /relay-withdraw succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-start') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        return formatStatus(await planner.mutate(record, { type: 'start' }))
+      })
+      return { text: `Relay command /relay-start succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-interrupt') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const reason = planner.cleanTitle(args, 500) || 'Interrupted by user'
+        return formatStatus(await planner.mutate(record, { type: 'interrupt', reason }))
+      })
+      return { text: `Relay command /relay-interrupt succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-resume') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        return formatStatus(await planner.mutate(record, { type: 'resume' }))
+      })
+      return { text: `Relay command /relay-resume succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-retry') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const blocked = record.tasks.map((task, index) => ({ task, number: index + 1 })).filter(item => item.task.status === 'blocked')
+        if (!blocked.length) throw new Tool.Error({ message: 'No blocked tasks to retry on this record.' })
+        const raw = args.trim()
+        let taskID: string | undefined
+        let hint: string | undefined
+        if (raw) {
+          const allMatch = raw.match(/^all(?:\s+([\s\S]+))?$/i)
+          const numMatch = raw.match(/^(\d+)(?:\s+([\s\S]+))?$/)
+          if (allMatch) {
+            hint = allMatch[1]?.trim() || undefined
+          } else if (numMatch) {
+            const selected = blocked.find(item => item.number === Number(numMatch[1]))
+            if (!selected) {
+              const list = blocked.map(item => `${item.number}. ${item.task.title}`).join('\n')
+              throw new Tool.Error({ message: `Usage: /relay-retry [task# | all] [hint]\nBlocked tasks:\n${list}` })
+            }
+            taskID = selected.task.id
+            hint = numMatch[2]?.trim() || undefined
+          } else {
+            hint = raw
+          }
+        }
+        if (hint && Array.from(hint).length > 1000) throw new Tool.Error({ message: 'Retry hint must be 1000 characters or fewer.' })
+        return formatStatus(await planner.mutate(record, { type: 'retryTasks', ...(taskID ? { taskID } : {}), ...(hint ? { hint } : {}) }))
+      })
+      return { text: `Relay command /relay-retry succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-cancel') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        const reason = planner.cleanTitle(args || 'Cancelled by user', 500) || 'Cancelled by user'
+        return formatStatus(await planner.cancel!(record, reason))
+      })
+      return { text: `Relay command /relay-cancel succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-signoff') {
+      const waiting = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.signOff) throw new StoreError('invalid_op')
+        const pendingRecord = await planner.signOff(record, sessionID)
+        return `Relay sign-off permission prompt opened for record ${pendingRecord.id} (revision ${pendingRecord.revision}).`
+      })
+      return { text: `${waiting} Tell the user concisely to approve the relay.signoff permission prompt to complete the record. Do not edit files, run commands, or call tools.` }
+    }
+    if (name === 'relay-add-task') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const pipe = args.indexOf('|')
+        const title = (pipe >= 0 ? args.slice(0, pipe) : args).trim()
+        if (!title || Array.from(title).length > 2000) throw new Tool.Error({ message: 'Usage: /relay-add-task <title> [| path1, path2]' })
+        const rawScope = pipe >= 0 ? args.slice(pipe + 1) : ''
+        const entries = rawScope.split(',').map(item => item.trim()).filter(Boolean)
+        const scoped = entries.length ? validateAllowedPaths(entries) : { ok: true as const, paths: undefined }
+        if (!scoped.ok) throw new Tool.Error({ message: scoped.message })
+        return formatStatus(await planner.mutate(record, { type: 'addTask', title, ...(scoped.paths ? { allowedPaths: scoped.paths } : {}) }))
+      })
+      return { text: `Relay command /relay-add-task succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-set-task-scope') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const match = args.trim().match(/^(\d+)\s+([\s\S]+)$/)
+        const index = match ? Number(match[1]) - 1 : -1
+        const task = record.tasks[index]
+        const rawScope = match ? match[2].trim() : ''
+        if (!task || !rawScope) {
+          const list = record.tasks.map((item, i) => `${i + 1}. ${item.title}${item.allowedPaths?.length ? ` (${item.allowedPaths.join(', ')})` : ''}`).join('\n') || '(no tasks)'
+          throw new Tool.Error({ message: `Usage: /relay-set-task-scope <task#> <path1, path2 | clear>\nTasks:\n${list}` })
+        }
+        const clear = /^(clear|none|\*)$/i.test(rawScope)
+        const entries = clear ? [] : rawScope.split(',').map(item => item.trim()).filter(Boolean)
+        const scoped = entries.length ? validateAllowedPaths(entries) : { ok: true as const, paths: undefined }
+        if (!scoped.ok) throw new Tool.Error({ message: scoped.message })
+        return formatStatus(await planner.mutate(record, { type: 'updateTaskScope', taskID: task.id, ...(scoped.paths ? { allowedPaths: scoped.paths } : {}) }))
+      })
+      return { text: `Relay command /relay-set-task-scope succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-set-task-status') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const match = args.trim().match(/^(\d+)\s+(.+)$/)
+        const index = match ? Number(match[1]) - 1 : -1
+        const status = match ? match[2].trim().toLowerCase().replace(/\s+/g, '_') : ''
+        const task = record.tasks[index]
+        if (!task || !statuses.includes(status as Status)) {
+          const list = record.tasks.map((item, i) => `${i + 1}. ${item.title} (${item.status})`).join('\n') || '(no tasks)'
+          throw new Tool.Error({ message: `Usage: /relay-set-task-status <task#> <${statuses.join('|')}>\nTasks:\n${list}` })
+        }
+        return formatStatus(await planner.mutate(record, { type: 'setTaskStatus', taskID: task.id, status: status as Status }))
+      })
+      return { text: `Relay command /relay-set-task-status succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-assign-task') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const parts = args.trim().split(/\s+/).filter(Boolean)
+        const index = parts[0] && /^\d+$/.test(parts[0]) ? Number(parts[0]) - 1 : -1
+        const role = (parts[1] ?? '').toLowerCase()
+        const task = record.tasks[index]
+        const allowedRoles: Owner['role'][] = ['planner', 'builder', 'reviewer']
+        if (!task || !allowedRoles.includes(role as Owner['role'])) {
+          const list = record.tasks.map((item, i) => `${i + 1}. ${item.title}`).join('\n') || '(no tasks)'
+          throw new Tool.Error({ message: `Usage: /relay-assign-task <task#> <planner|builder|reviewer> [sessionID]\nTasks:\n${list}` })
+        }
+        const owner: Owner = { role: role as Owner['role'], ...(parts[2] ? { sessionID: parts[2] } : {}) }
+        return formatStatus(await planner.mutate(record, { type: 'assignTask', taskID: task.id, owner }))
+      })
+      return { text: `Relay command /relay-assign-task succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-add-check') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const parts = args.split('|').map(item => item.trim())
+        if (parts.length < 4 || !parts[0] || !parts[1]) throw new Tool.Error({ message: 'Usage: /relay-add-check <name> | <command> | <command|playwright> | <automated-required|manual-allowed|not-applicable> [| <task|final>] [| <reason>]' })
+        const [checkName, commandText, adapter, policy] = parts
+        let scope: Check['scope']
+        let reason: string | undefined
+        if (parts.length >= 5 && parts[4]) {
+          if (parts[4] === 'task' || parts[4] === 'final') {
+            scope = parts[4]
+            reason = parts[5] || undefined
+          } else if (policy === 'not-applicable' && parts.length === 5) {
+            reason = parts[4]
+          } else {
+            throw new Tool.Error({ message: 'Check scope must be "task" or "final". Usage: /relay-add-check <name> | <command> | <command|playwright> | <automated-required|manual-allowed|not-applicable> [| <task|final>] [| <reason>]' })
+          }
+        }
+        const check: Check = { id: randomUUID(), name: checkName, command: commandText, adapter: adapter as Check['adapter'], policy: policy as Check['policy'], ...(scope ? { scope } : {}), ...(reason ? { reason } : {}) }
+        try { validateCheck(check) }
+        catch (failure) {
+          if (!(failure instanceof StoreError)) throw failure
+          throw new Tool.Error({ message: 'Invalid check: use a nonempty name (120 max), command (160 max), adapter (command|playwright), policy (automated-required|manual-allowed|not-applicable), optional scope (task|final), and a reason for not-applicable.' })
+        }
+        return formatStatus(await planner.mutate(record, { type: 'addCheck', check }))
+      })
+      return { text: `Relay command /relay-add-check succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-remove-check') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.mutate) throw new StoreError('invalid_op')
+        const query = args.trim()
+        const check = /^\d+$/.test(query)
+          ? record.checks[Number(query) - 1]
+          : record.checks.find(item => item.name.trim() === query) ?? record.checks.find(item => item.name.trim().toLowerCase() === query.toLowerCase())
+        if (!check) {
+          const list = record.checks.map((item, i) => `${i + 1}. ${item.name}`).join('\n') || '(no checks)'
+          throw new Tool.Error({ message: `Usage: /relay-remove-check <check# or name>\nChecks:\n${list}` })
+        }
+        return formatStatus(await planner.mutate(record, { type: 'removeCheck', checkID: check.id }))
+      })
+      return { text: `Relay command /relay-remove-check succeeded. Confirm concisely to the user with the status below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-manual-verify') {
+      const waiting = await runPlainAction(async () => {
+        const record = await current(sessionID)
+        if (!planner.recordManual) throw new StoreError('invalid_op')
+        const [runs, evidence] = await Promise.all([planner.store.listRuns(record.id), planner.store.listEvidence(record.id)])
+        const choices = record.tasks.flatMap(task => record.checks.filter(check => canRecordManual(record, task.id, check, evidence, runs)).map(check => ({ task, check })))
+        if (!choices.length) throw new Tool.Error({ message: 'No manual verification check is currently waiting on this record.' })
+        const trimmed = args.trim()
+        const numbered = trimmed.match(/^(\d+)\s*\|\s*([\s\S]+)$/)
+        let selected: (typeof choices)[number] | undefined
+        let note = ''
+        if (numbered) {
+          selected = choices[Number(numbered[1]) - 1]
+          note = numbered[2].trim()
+        } else if (choices.length === 1 && trimmed) {
+          selected = choices[0]
+          note = trimmed
+        }
+        if (!selected || !note) {
+          const list = choices.map((choice, i) => `${i + 1}. ${choice.task.title} / ${choice.check.name}`).join('\n')
+          throw new Tool.Error({ message: `Usage: /relay-manual-verify [<choice#> |] <note>\nEligible manual checks:\n${list}` })
+        }
+        const pendingRecord = await planner.recordManual(record, selected.task.id, selected.check.id, note, sessionID)
+        return `Relay manual verification permission prompt opened for "${selected.task.title}" / "${selected.check.name}" on record ${pendingRecord.id} (revision ${pendingRecord.revision}).`
+      })
+      return { text: `${waiting} Tell the user concisely to approve the relay.verify permission prompt, then run /relay-resume to continue. Do not edit files, run commands, or call tools.` }
+    }
+    if (name === 'relay-audit') {
+      const text = await runPlainAction(async () => {
+        await planner.validateSession(sessionID)
+        const records = (await planner.store.list()).filter(record => record.sessionID === sessionID).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        if (!records.length) return 'No Relay records belong to this session.'
+        const lines = await Promise.all(records.map(async record => {
+          const runs = await planner.store.listRuns(record.id)
+          return `${record.id.slice(0, 8)} | ${auditSummary(record, runs)}`
+        }))
+        return lines.join('\n')
+      })
+      return { text: `Relay command /relay-audit was executed by the user. Reply concisely with the audit summary below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-export') {
+      const text = await runPlainAction(async () => {
+        const record = await current(sessionID, true)
+        if (!planner.exportReport) throw new StoreError('invalid_op')
+        const exported = await planner.exportReport(record.id, true)
+        return `Exported Relay audit report for ${record.id} (${record.title}) to ${exported.path ?? exported.name}.`
+      })
+      return { text: `Relay command /relay-export succeeded. Confirm concisely to the user with the exported file path below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    if (name === 'relay-validate-config') {
+      const text = await runPlainAction(async () => {
+        await planner.validateSession(sessionID)
+        if (!planner.validateConfig) throw new StoreError('invalid_op')
+        return formatConfigReport(await planner.validateConfig())
+      })
+      return { text: `Relay command /relay-validate-config was executed by the user. Reply concisely with the validation report below. Do not edit files, run commands, or call tools.\n\n${text}` }
+    }
+    const text = await runPlainAction(async () => {
+      await planner.validateSession(sessionID)
+      if (!planner.probeImage) throw new StoreError('invalid_op')
+      return formatConfigReport(await planner.probeImage(sessionID))
+    })
+    return { text: `Relay command /relay-probe-image was executed by the user. Reply concisely with the image probe result below. Do not edit files, run commands, or call tools.\n\n${text}` }
+  }
+  const promptHook = ctx.session?.hook ? await ctx.session.hook('prompt', async input => {
+    const parsed = parsePlainRelayCommand(input.prompt.text)
+    if (!parsed) return
+    const result = await executeRelayCommand(parsed.name, input.sessionID, parsed.args)
+    input.prompt.text = result.text
+  }) : undefined
+  const commands = await ctx.command.transform(editor => {
+    for (const def of relayCommands) {
+      editor.add({
+        name: def.name,
+        description: def.description,
+        execute: async input => {
+          const result = await executeRelayCommand(def.name, input.sessionID, input.prompt.text)
+          if (def.name === 'relay') {
+            try {
+              await ctx.session.prompt({ sessionID: input.sessionID, delivery: input.delivery, text: result.text,
+                ...(input.prompt.files ? { files: input.prompt.files } : {}), ...(input.prompt.agents ? { agents: input.prompt.agents } : {}), ...(input.prompt.skills ? { skills: input.prompt.skills } : {}) })
+            } catch (failure) {
+              if (result.record) await planner.restore?.(result.record)
+              console.error('Relay planner prompt failed', result.record?.id, failure)
+              throw new Tool.Error({ message: 'Could not start the Relay planner. The draft was retained and model restoration was attempted. Cancel the draft before retrying /relay.' })
+            }
+            return
+          }
+          await ctx.session.prompt({ sessionID: input.sessionID, delivery: input.delivery, text: result.text })
+        },
+      })
+    }
+  })
   const tools = await ctx.tool.transform(editor => {
     editor.add({ name: 'relay_plan_cancel', description: 'Cancel this session\'s draft plan with a reason (max 500 characters) when no work is needed.', input: { type: 'object', properties: { reason: { type: 'string', description: 'Cancellation reason, max 500 characters.', minLength: 1, maxLength: 500 } }, required: ['reason'], additionalProperties: false }, execute: async (raw, context) => readable(async () => {
       const record = await current(context.sessionID)
@@ -106,7 +491,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
       const cancelled = await planner.cancel!(record, reason)
       return renderStatus(cancelled, await planner.store.listRuns(record.id), await planner.store.listEvidence(record.id))
     }) })
-    editor.add({ name: 'relay_config_set', description: 'Validate Relay settings and request human permission before saving.', input: { type: 'object', properties: { roles: { type: 'object', properties: Object.fromEntries(roles.map(role => [role, { type: 'object', properties: { providerID: { type: 'string', minLength: 1 }, id: { type: 'string', minLength: 1 }, variant: { type: 'string', minLength: 1 } }, required: ['providerID', 'id'], additionalProperties: false }])), additionalProperties: false }, limits: { type: 'object', properties: { maxFixCycles: { type: 'integer', minimum: 0, maximum: 5 }, maxRunningTasks: { type: 'integer', minimum: 1, maximum: 4 } }, additionalProperties: false }, widths: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'integer', minimum: 320, maximum: 3840 } }, autoStart: { type: 'boolean' }, explorer: { type: 'boolean' }, brainstormFirst: { type: 'boolean' } }, additionalProperties: false }, execute: async (raw, context) => readable(async () => {
+    editor.add({ name: 'relay_config_set', description: 'Validate Relay settings and request human permission before saving.', input: { type: 'object', properties: { roles: { type: 'object', properties: Object.fromEntries(roles.map(role => [role, { type: 'object', properties: { providerID: { type: 'string', minLength: 1 }, id: { type: 'string', minLength: 1 }, variant: { type: 'string', minLength: 1 } }, required: ['providerID', 'id'], additionalProperties: false }])), additionalProperties: false }, limits: { type: 'object', properties: { maxFixCycles: { type: 'integer', minimum: 0, maximum: 5 }, maxRunningTasks: { type: 'integer', minimum: 1, maximum: 4 }, workerTimeoutMs: { type: 'integer', minimum: 60000, maximum: 3600000 } }, additionalProperties: false }, widths: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'integer', minimum: 320, maximum: 3840 } }, autoStart: { type: 'boolean' }, explorer: { type: 'boolean' }, brainstormFirst: { type: 'boolean' }, reviewMode: { enum: ['pragmatic', 'strict'] } }, additionalProperties: false }, execute: async (raw, context) => readable(async () => {
       permitted(context.sessionID); await planner.validateSession(context.sessionID)
       const input = raw as ConfigInput
       try { validateSettings(input, (await ctx.model.list({})).data) } catch (failure) { throw new Tool.Error({ message: (failure as Error).message }) }
@@ -124,7 +509,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
         const signal = context.signal
         if (signal.aborted) throw new Tool.Error({ message: 'Explorer interrupted before starting.' })
         const child = await ctx.session.create({ parentID: context.sessionID, title: `Relay explore: ${planner.cleanTitle(input.question, 80)}`, model: explorer, location: { directory: record.location.directory },
-          permissions: [...['edit', 'write', 'shell', 'subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', 'relay.configure', ...plannerTools, 'relay_report'].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials] })
+          permissions: [...[...EDIT_ACTIONS, 'shell', 'subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', 'relay.configure', ...plannerTools, 'relay_report'].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials] })
         explorers.add(child.id)
         let stopped = false; let timer: ReturnType<typeof setTimeout> | undefined; let abort = () => {}
         const interrupt = () => { void ctx.session.interrupt({ sessionID: child.id }).catch(failure => console.error('Relay explorer interrupt failed', child.id, failure)) }
@@ -134,6 +519,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
             abort = () => reject(stop('Explorer interrupted. No result was recorded.'))
             signal.addEventListener('abort', abort, { once: true })
             timer = setTimeout(() => reject(stop('Explorer timed out after 10 minutes. No result was recorded.')), 600000)
+            timer.unref?.()
             if (signal.aborted) abort()
           })
           const work = async () => {
@@ -160,7 +546,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
         } finally { clearTimeout(timer); signal.removeEventListener('abort', abort) }
       }) })
     editor.add({ name: 'relay_plan_add', description: 'Add tasks and verification checks to this session’s draft Relay plan. Does not execute work.',
-      input: { type: 'object', properties: { tasks: { type: 'array', minItems: 1, maxItems: 200, items: { anyOf: [{ type: 'string', minLength: 1, maxLength: 2000 }, { type: 'object', properties: { title: { type: 'string', minLength: 1, maxLength: 2000 }, allowedPaths: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 200 } } }, required: ['title'], additionalProperties: false }] } }, checks: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 120 }, command: { type: 'string', minLength: 1, maxLength: 160 }, adapter: { enum: ['command', 'playwright'] }, policy: { enum: ['automated-required', 'manual-allowed', 'not-applicable'] }, scope: { enum: ['task', 'final'] }, reason: { type: 'string', maxLength: 500 }, screenshotDir: { type: 'string' } }, required: ['name', 'command', 'adapter', 'policy'], additionalProperties: false } } }, additionalProperties: false },
+      input: { type: 'object', properties: { tasks: { type: 'array', minItems: 1, maxItems: 200, items: { anyOf: [{ type: 'string', minLength: 1, maxLength: 2000 }, { type: 'object', properties: { title: { type: 'string', minLength: 1, maxLength: 2000 }, allowedPaths: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 200 } } }, required: ['title'], additionalProperties: false }] } }, checks: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 120 }, command: { type: 'string', minLength: 1, maxLength: 160 }, adapter: { enum: ['command', 'playwright'] }, policy: { enum: ['automated-required', 'manual-allowed', 'not-applicable'] }, scope: { enum: ['task', 'final'] }, preflight: { type: 'boolean' }, reason: { type: 'string', maxLength: 500 }, screenshotDir: { type: 'string' } }, required: ['name', 'command', 'adapter', 'policy'], additionalProperties: false } } }, additionalProperties: false },
       execute: async (raw, context) => readable(async () => {
         let record = await current(context.sessionID)
         const input = raw as { tasks?: (string | { title: string; allowedPaths?: string[] })[]; checks?: Omit<Check, 'id' | 'timeoutMs'>[] }
@@ -170,7 +556,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
           try { validateCheck(check) }
           catch (failure) {
             if (!(failure instanceof StoreError)) throw failure
-            throw new Tool.Error({ message: `Invalid check "${planner.cleanTitle(check.name, 120)}": use a nonempty name (120 characters max), command (160 max), a supported adapter/policy/scope ("task" or "final"), a reason for not-applicable, and a relative screenshotDir without parent traversal for playwright only. Control and format characters are unsupported.` })
+            throw new Tool.Error({ message: `Invalid check "${planner.cleanTitle(check.name, 120)}": use a nonempty name (120 characters max), command (160 max), a supported adapter/policy/scope ("task" or "final"), optional preflight boolean (task-scoped only), a reason for not-applicable, and a relative screenshotDir without parent traversal for playwright only. Control and format characters are unsupported.` })
           }
         }
         if (!(input.tasks?.length || checks.length)) throw new Tool.Error({ message: 'Add at least one task or check.' })
@@ -200,5 +586,5 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
     editor.add({ name: 'relay_status', description: 'Read this session’s Relay record, pending approval and latest outcome.', input: { type: 'object', properties: {}, additionalProperties: false },
       execute: async (_, context) => readable(async () => { const record = planner.snapshot(await current(context.sessionID, true)); const config = await planner.config?.(); return [config ? [configSummary(config), ...roles.map(role => `${role}: ${config.models[role] ? `${config.models[role]!.providerID}/${config.models[role]!.id}${config.models[role]!.variant ? ` (${config.models[role]!.variant})` : ''}` : 'not configured'}`)].join('\n') : '', renderStatus(record, await planner.store.listRuns(record.id), await planner.store.listEvidence(record.id)), pendingMessage(record), approvalMessage(record)].filter(Boolean).join('\n\n') }) })
   })
-  return { dispose: async () => { await command.dispose(); await configure.dispose(); await tools.dispose() } }
+  return { dispose: async () => { await promptHook?.dispose(); await commands.dispose(); await tools.dispose() } }
 }

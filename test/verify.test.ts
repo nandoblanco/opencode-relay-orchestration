@@ -1,10 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { preflight, runCheck, MAX_SCREENSHOT_COUNT, MAX_SCREENSHOT_BYTES } from '../src/verify.ts'
+import { clipOutput, preflight, runCheck, MAX_SCREENSHOT_COUNT, MAX_SCREENSHOT_BYTES } from '../src/verify.ts'
 import { EventEmitter } from 'node:events'
 import type { Check } from '../src/model.ts'
-import { mkdir, mkdtemp, writeFile, rm, utimes } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, rm, utimes, symlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 const check: Check = { id: 'check', name: 'Test', adapter: 'command', command: 'test', policy: 'automated-required' }
 test('non-Windows checks detach, kill the process group and fall back to child kill', async t => {
   t.mock.property(process, 'platform', 'linux')
@@ -59,9 +60,19 @@ function importer(code: number, output = '') {
     return child
   } }) as any
 }
-test('adapter records exit, tail and no-screenshot unverified rather than pass', async () => {
-  const passed = await runCheck('.', check, undefined, importer(0, 'x'.repeat(5000)))
+test('adapter records exit, head+tail output and no-screenshot unverified rather than pass', async () => {
+  const big = 'HEAD_ROOT_ERROR\n' + 'x'.repeat(5000) + '\nTAIL_SUMMARY_LINE'
+  const passed = await runCheck('.', check, undefined, importer(0, big))
   assert.equal(passed.result, 'passed'); assert.equal(passed.output?.length, 4000)
+  assert.match(passed.output ?? '', /^HEAD_ROOT_ERROR/)
+  assert.match(passed.output ?? '', /\.\.\.\[truncated\]\.\.\./)
+  assert.match(passed.output ?? '', /TAIL_SUMMARY_LINE$/)
+  assert.equal(clipOutput('short', 4000, 1200), 'short')
+  assert.equal(clipOutput('0123456789abcdef', 10, 4), '0123456789')
+  const clipped = clipOutput(big, 2400, 900)
+  assert.equal(clipped.length, 2400)
+  assert.match(clipped, /^HEAD_ROOT_ERROR/)
+  assert.match(clipped, /TAIL_SUMMARY_LINE$/)
   assert.equal((await runCheck('.', check, undefined, importer(1))).result, 'failed')
   const empty = await runCheck('.', { ...check, adapter: 'playwright', screenshotDir: 'does-not-exist' }, undefined, importer(0))
   assert.equal(empty.result, 'unverified'); assert.equal(empty.reason, 'no screenshots produced')
@@ -118,7 +129,7 @@ test('Playwright fails loudly when screenshot count or total bytes exceed caps',
     const overCount = await runCheck(directory, { ...check, adapter: 'playwright' }, undefined, countSpawn)
     assert.equal(overCount.result, 'failed')
     assert.deepEqual(overCount.screenshots, [])
-    assert.match(overCount.reason ?? '', /screenshot cap exceeded: 9 files exceeds limit 8/)
+    assert.match(overCount.reason ?? '', /screenshot cap exceeded: 41 files exceeds limit 40/)
 
     const bytesDir = join(directory, 'big-shots')
     await mkdir(bytesDir)
@@ -138,4 +149,46 @@ test('Playwright fails loudly when screenshot count or total bytes exceed caps',
     assert.deepEqual(overBytes.screenshots, [])
     assert.match(overBytes.reason ?? '', /screenshot cap exceeded: .* bytes exceeds limit/)
   } finally { await rm(directory, { recursive: true }) }
+})
+test('preflight resolves Playwright via junction/ancestor stat, external script dirs, npm scripts and createRequire targets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'relay-pw-preflight-'))
+  try {
+    const appDir = join(root, 'app')
+    const protoDir = join(appDir, 'design-prototype')
+    const toolsPw = join(root, 'tools', 'playwright', 'node_modules', 'playwright')
+    const skillScripts = join(root, 'skills', 'verify-ui', 'scripts')
+    const skillPw = join(root, 'skills', 'verify-ui', 'node_modules', '@playwright', 'test')
+    await mkdir(protoDir, { recursive: true })
+    await mkdir(toolsPw, { recursive: true })
+    await mkdir(skillScripts, { recursive: true })
+    await mkdir(skillPw, { recursive: true })
+    // package.json without index.js so Node createRequire.resolve('playwright') throws and exercises the stat fallback
+    await writeFile(join(toolsPw, 'package.json'), JSON.stringify({ name: 'playwright', main: 'missing.js' }))
+    await writeFile(join(skillPw, 'package.json'), JSON.stringify({ name: '@playwright/test', main: 'missing.js' }))
+    await writeFile(join(root, 'tools', 'playwright', 'package.json'), JSON.stringify({ name: 'tools-playwright' }))
+    await writeFile(join(skillScripts, 'verify-ui.mjs'), 'import { chromium } from "playwright";\n')
+    await writeFile(join(protoDir, 'verify-review.mjs'), "import { createRequire } from 'node:module';\nconst r = createRequire(new URL('../../tools/playwright/package.json', import.meta.url));\n")
+    await writeFile(join(appDir, 'package.json'), JSON.stringify({ name: 'app', scripts: { 'verify:ui': 'cd design-prototype && node verify-review.mjs' } }))
+
+    // Unrelated command in a directory with no local Playwright still fails
+    const missing = await preflight(appDir, [{ ...check, adapter: 'playwright', command: 'node missing.mjs' }])
+    assert.equal(missing.checks[0].available, false)
+    assert.equal(missing.checks[0].reason, 'Playwright package unavailable')
+
+    // External script whose ancestor has node_modules/@playwright/test
+    const viaSkill = await preflight(appDir, [{ ...check, adapter: 'playwright', command: `node "${join(skillScripts, 'verify-ui.mjs')}" http://localhost` }])
+    assert.equal(viaSkill.checks[0].available, true)
+
+    // Local script referencing shared tools/playwright/package.json via createRequire + cd / npm run
+    const viaDirect = await preflight(appDir, [{ ...check, adapter: 'playwright', command: 'node design-prototype/verify-review.mjs' }])
+    assert.equal(viaDirect.checks[0].available, true)
+    const viaNpm = await preflight(appDir, [{ ...check, adapter: 'playwright', command: 'npm run verify:ui' }])
+    assert.equal(viaNpm.checks[0].available, true)
+
+    // Junction / symlink inside app/node_modules/playwright resolves via stat even when createRequire.resolve fails
+    await mkdir(join(appDir, 'node_modules'), { recursive: true })
+    await symlink(toolsPw, join(appDir, 'node_modules', 'playwright'), process.platform === 'win32' ? 'junction' : 'dir')
+    const viaJunction = await preflight(appDir, [{ ...check, adapter: 'playwright', command: 'node missing.mjs' }])
+    assert.equal(viaJunction.checks[0].available, true)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

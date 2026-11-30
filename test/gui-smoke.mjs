@@ -31,7 +31,7 @@ try {
       const registrations = []; const listeners = new Set()
       const [session, setSession] = solid.createSignal(undefined)
       const [mode, setMode] = solid.createSignal('dark')
-      const state = { records: [], runs: [], stale: false, calls: [], snapshotCount: 0, listeners, setSession, setMode, pending: false, release: null, refreshFails: false, mutationPending: false, config: { roles: ['planner', 'builder', 'reviewer'].map(role => ({ role, exists: false, enabled: false, variant: false, tools: false, image: 'not configured', errors: [] })), errors: [], limits: { maxRunningTasks: 1, maxFixCycles: 2 }, enableProbe: false } }
+      const state = { records: [], runs: [], stale: false, calls: [], snapshotCount: 0, listeners, setSession, setMode, pending: false, release: null, refreshFails: false, mutationPending: false, config: { roles: ['planner', 'builder', 'reviewer'].map(role => ({ role, exists: false, enabled: false, variant: false, tools: false, image: 'not configured', errors: [] })), errors: [], limits: { maxRunningTasks: 1, maxFixCycles: 2 }, enableProbe: false, reviewMode: 'pragmatic' } }
       const api = {
         exportReport: async ({ recordID }) => { if (state.writeFails) throw { type: 'invalid_op', message: 'Could not write report file.' }; if (state.exportFails) throw Error('export failed'); state.exportedRecord = recordID; return { name: 'relay-abcd1234.md', markdown: '# Relay audit\n' } },
         validateConfig: async () => { if (state.configFails) throw Error('offline'); return structuredClone(state.config) },
@@ -47,8 +47,8 @@ try {
         mutate: async (input, options) => {
           state.calls.push(['mutate', options]); if (state.mutationPending) await new Promise(resolve => { state.releaseMutation = resolve }); if (state.stale) { state.stale = false; const record = state.records.find(item => item.id === input.recordID); record.revision++; record.planRevision++; record.phase = 'draft'; record.tasks.push({ id: `external-${record.revision}`, title: 'Change from another client', status: 'pending', fixCycles: 0, updatedAt: '2026-11-19T12:00:00Z' }); throw { type: 'stale_revision', message: 'stale_revision', data: { currentRevision: record.revision } } }
           const record = state.records.find(item => item.id === input.recordID)
-          if (input.op.type === 'addCheck') { record.checks ??= []; record.checks.push(input.op.check); record.revision++; record.planRevision++; return structuredClone(record) }
-          if (input.op.type === 'removeCheck') { record.checks = record.checks.filter(check => check.id !== input.op.checkID); record.revision++; record.planRevision++; return structuredClone(record) }
+          if (input.op.type === 'addCheck') { record.checks ??= []; record.checks.push(input.op.check); record.revision++; record.planRevision++; record.phase = 'draft'; delete record.interruptReason; return structuredClone(record) }
+          if (input.op.type === 'removeCheck') { record.checks = record.checks.filter(check => check.id !== input.op.checkID); record.revision++; record.planRevision++; record.phase = 'draft'; delete record.interruptReason; return structuredClone(record) }
           if (['completed', 'cancelled'].includes(record.phase)) throw { type: 'invalid_op' }
           if (record.revision !== input.expectedRevision) throw { type: 'stale_revision', data: { currentRevision: record.revision } }
           if (record.phase === 'running' && ['setTaskStatus', 'assignTask'].includes(input.op.type)) throw { type: 'invalid_op' }
@@ -68,8 +68,14 @@ try {
             if (input.op.type === 'interrupt' && (!input.op.reason.trim() || Array.from(input.op.reason.trim()).length > 500)) throw { type: 'invalid_op' }
           }
           if (input.op.type === 'addTask') { record.tasks.push({ id: `added-${record.tasks.length}`, title: input.op.title, ...(input.op.allowedPaths?.length ? { allowedPaths: input.op.allowedPaths } : {}), status: 'pending', fixCycles: 0, updatedAt: '2026-11-19T12:00:00Z' }); record.planRevision++; record.phase = 'draft' }
+          else if (input.op.type === 'updateTaskScope') { const target = record.tasks.find(task => task.id === input.op.taskID); if (input.op.allowedPaths?.length) target.allowedPaths = input.op.allowedPaths; else delete target.allowedPaths; record.planRevision++; record.phase = 'draft'; delete record.interruptReason }
           else if (input.op.type === 'setTaskStatus') record.tasks.find(task => task.id === input.op.taskID).status = input.op.status
           else if (input.op.type === 'assignTask') record.tasks.find(task => task.id === input.op.taskID).owner = input.op.owner
+          else if (input.op.type === 'retryTasks') {
+            state.lastRetryHint = input.op.hint
+            record.tasks.forEach(task => { if (task.status === 'blocked' && (!input.op.taskID || task.id === input.op.taskID)) { task.status = 'pending'; task.fixCycles = 0; delete task.owner; if (input.op.hint) task.retryHint = input.op.hint; else delete task.retryHint } })
+            record.phase = 'running'; delete record.interruptReason
+          }
           else { record.phase = input.op.type === 'start' || input.op.type === 'resume' ? 'running' : input.op.type === 'interrupt' ? 'interrupted' : input.op.type === 'complete' ? 'completed' : 'cancelled'; if (input.op.type === 'interrupt') record.interruptReason = input.op.reason; else delete record.interruptReason }
           record.revision++; return structuredClone(record)
         },
@@ -97,7 +103,9 @@ try {
     await page.getByText('No relay record', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Validate config', exact: true }).click()
     await page.getByText(/planner: not configured/).waitFor()
+    await page.getByText(/Review mode: pragmatic · Worker timeout: 30m/).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Run image probe' }).count(), 0)
+    if ((width === 280 || width === 480) && !process.env.RELAY_PRESERVE_CAPTURES) await page.locator('#panel').screenshot({ path: join(root, `.screenshots/review-mode-${width}.png`) })
     await capture('roles-not-configured')
     for (const state of ['declared', 'verified', 'failed', 'error', 'invalid']) {
       await page.evaluate(state => { window.smoke.config.enableProbe = true; window.smoke.config.roles = ['planner', 'builder', 'reviewer'].map(role => ({ role, model: { providerID: 'test', id: `${role}-model`, variant: 'high' }, exists: true, enabled: state !== 'invalid', variant: state !== 'invalid', tools: state !== 'invalid', image: role === 'reviewer' ? state === 'invalid' ? 'unavailable' : state : 'not required', errors: state === 'invalid' ? ['Model is disabled', 'Variant not found', 'Tools are required'] : [], ...(role === 'reviewer' && ['verified', 'failed', 'error'].includes(state) ? { probe: { status: state, sessionID: 'mock-child', answer: state === 'error' ? 'The host could not complete the image probe. No vision verdict was recorded.' : state === 'verified' ? 'red' : 'blue', tokens: { input: state === 'error' ? 0 : 4, output: state === 'error' ? 0 : 1, reasoning: 0, cache: { read: 0, write: 0 } }, at: '2026-11-20T12:00:00Z' } } : {}) })) }, state)
@@ -523,7 +531,14 @@ try {
       }, { record, state })
       await page.getByRole('button', { name: 'Refresh', exact: true }).click()
       await page.getByRole('heading', { name: 'Worker progress', exact: true }).waitFor()
-      if (state === 'escalated') { await page.getByText(/Needs your attention: fix cycles exhausted/).waitFor(); assert.equal(await page.getByRole('combobox', { name: 'Status', exact: true }).isEnabled(), true) }
+      if (state === 'escalated') {
+        await page.getByText(/Needs your attention: fix cycles exhausted/).waitFor()
+        assert.equal(await page.getByRole('combobox', { name: 'Status', exact: true }).isEnabled(), true)
+        assert.equal(await page.getByRole('button', { name: 'Retry blocked', exact: true }).count(), 1)
+        assert.equal(await page.getByRole('button', { name: 'Retry task', exact: true }).count(), 1)
+        await page.getByRole('textbox', { name: 'Retry hint (optional)', exact: true }).fill('Focus on auth edge case')
+        if (!process.env.RELAY_PRESERVE_CAPTURES) await page.screenshot({ path: join(root, `.screenshots/retry-blocked-${width}.png`), fullPage: true })
+      }
       else { assert.equal(await page.getByRole('combobox', { name: 'Status', exact: true }).isDisabled(), true); assert.equal(await page.getByRole('combobox', { name: 'Owner role', exact: true }).isDisabled(), true) }
       if (state === 'findings') await page.getByText('2 findings (1 major)', { exact: true }).waitFor()
       if (state === 'tokens-totals') await page.getByText('Tokens: input 20, output 10, reasoning 4, cache read 6, cache write 8', { exact: true }).waitFor()
@@ -595,6 +610,10 @@ try {
       }, record)
       await page.getByRole('button', { name: 'Refresh', exact: true }).click()
       await page.getByText('Scope: src/styles/**', { exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Edit scope', exact: true }).first().click()
+      await page.getByLabel('Allowed paths (blank to clear)', { exact: true }).fill('src/styles/**, src/theme.css')
+      await page.getByRole('button', { name: 'Save scope', exact: true }).click()
+      await page.getByText('Scope: src/styles/**, src/theme.css', { exact: true }).waitFor()
       await page.getByText('Policy: automated-required · Final gate', { exact: true }).waitFor()
       await page.getByText(/Deferred to final gate/).first().waitFor()
       await page.getByLabel('Task title', { exact: true }).fill('Tighten report escaping')

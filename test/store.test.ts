@@ -43,7 +43,7 @@ test('v2 migration is read-only and draft checks validate and invalidate plan re
   r = await store.mutate(r.id, r.revision, { type: 'removeCheck', checkID: 'check' }); assert.equal(r.planRevision, 3)
   r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: verificationCheck })
   r = await store.approve(r.id, r.revision, async () => {})
-  for (const phase of ['approved', 'running', 'interrupted', 'completed', 'cancelled']) {
+  for (const phase of ['approved', 'running', 'completed', 'cancelled']) {
     storage.data.set(key, { ...r, phase })
     for (const op of [{ type: 'addCheck', check: { ...verificationCheck, id: 'other' } }, { type: 'removeCheck', checkID: 'check' }] as Op[]) await assert.rejects(store.mutate(r.id, r.revision, op), /invalid_op/)
   }
@@ -337,4 +337,184 @@ test('reconcile logs one failed record and still interrupts a later record', asy
   const failing = createStore({ ...storage, set: async (key, value) => { if (key.endsWith(first.id)) throw Error('write failed'); await storage.set(key, value) } }, location)
   assert.equal((await failing.reconcile()).length, 1); assert.equal(logs.mock.callCount(), 1)
   assert.equal((await store.get(first.id)).phase, 'running'); assert.equal((await store.list()).filter(r => r.phase === 'interrupted').length, 1)
+})
+test('blocked-to-pending resets fixCycles/owner, retryTasks rescues deadlocked runs and resume auto-retries blocked tasks', async () => {
+  const store = createStore(memoryStorage(), location)
+  let r = await store.create('Recovery')
+  r = await store.mutate(r.id, r.revision, { type: 'addTask', title: 'Task 1' })
+  r = await store.mutate(r.id, r.revision, { type: 'addTask', title: 'Task 2' })
+  r = await store.approve(r.id, r.revision, async () => {})
+  r = await store.mutate(r.id, r.revision, { type: 'start' })
+  r = await store.write(r.id, r.revision, next => {
+    next.phase = 'interrupted'
+    next.interruptReason = 'escalated: fix cycles exhausted'
+    next.tasks[0].status = 'blocked'; next.tasks[0].fixCycles = 2; next.tasks[0].owner = { role: 'builder' }
+    next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2; next.tasks[1].owner = { role: 'reviewer' }
+  })
+  // setTaskStatus blocked -> pending resets fixCycles and clears owner
+  r = await store.mutate(r.id, r.revision, { type: 'setTaskStatus', taskID: r.tasks[0].id, status: 'pending' })
+  assert.equal(r.tasks[0].status, 'pending')
+  assert.equal(r.tasks[0].fixCycles, 0)
+  assert.equal(r.tasks[0].owner, undefined)
+
+  // Resume with a pending task does NOT touch remaining blocked tasks
+  r = await store.mutate(r.id, r.revision, { type: 'resume' })
+  assert.equal(r.tasks[0].status, 'pending')
+  assert.equal(r.tasks[1].status, 'blocked')
+
+  // Deadlocked running record (0 running tasks) allows retryTasks for remaining blocked task
+  r = await store.mutate(r.id, r.revision, { type: 'retryTasks', taskID: r.tasks[1].id })
+  assert.equal(r.phase, 'running')
+  assert.equal(r.tasks[1].status, 'pending')
+  assert.equal(r.tasks[1].fixCycles, 0)
+  assert.equal(r.tasks[1].owner, undefined)
+
+  // Resume when 0 pending/running tasks remain auto-retries all blocked tasks
+  r = await store.write(r.id, r.revision, next => {
+    next.phase = 'interrupted'
+    next.tasks[0].status = 'completed'
+    next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2; next.tasks[1].owner = { role: 'builder' }
+  })
+  r = await store.mutate(r.id, r.revision, { type: 'resume' })
+  assert.equal(r.phase, 'running')
+  assert.equal(r.tasks[0].status, 'completed')
+  assert.equal(r.tasks[1].status, 'pending')
+  assert.equal(r.tasks[1].fixCycles, 0)
+  assert.equal(r.tasks[1].owner, undefined)
+
+  // Resume on an all-completed record preserves completed status for sign-off
+  r = await store.write(r.id, r.revision, next => {
+    next.phase = 'interrupted'
+    next.tasks[0].status = 'completed'
+    next.tasks[1].status = 'completed'
+  })
+  r = await store.mutate(r.id, r.revision, { type: 'resume' })
+  assert.equal(r.phase, 'running')
+  assert.deepEqual(r.tasks.map(t => t.status), ['completed', 'completed'])
+})
+test('preflight flag validates on task-scoped checks and keeps schemaVersion 3 backward compatibility', async () => {
+  const store = createStore(memoryStorage(), location)
+  let r = await store.create('Preflight check validation')
+  assert.equal(r.schemaVersion, 3)
+  r = await store.mutate(r.id, r.revision, {
+    type: 'addCheck',
+    check: { id: 'c1', name: 'Clean tree', adapter: 'command', command: 'npm run lint', policy: 'automated-required', scope: 'task', preflight: true },
+  })
+  assert.equal(r.checks[0].preflight, true)
+  // Legacy check without preflight continues to work cleanly
+  r = await store.mutate(r.id, r.revision, {
+    type: 'addCheck',
+    check: { id: 'c2', name: 'Unit tests', adapter: 'command', command: 'npm test', policy: 'automated-required' },
+  })
+  assert.equal(r.checks[1].preflight, undefined)
+  // Final-scoped check rejects preflight: true
+  await assert.rejects(
+    store.mutate(r.id, r.revision, {
+      type: 'addCheck',
+      check: { id: 'c3', name: 'Final E2E', adapter: 'command', command: 'npm run e2e', policy: 'automated-required', scope: 'final', preflight: true },
+    }),
+    { code: 'invalid_op' },
+  )
+  // Non-boolean preflight rejected
+  await assert.rejects(
+    store.mutate(r.id, r.revision, {
+      type: 'addCheck',
+      check: { id: 'c4', name: 'Bad flag', adapter: 'command', command: 'npm test', policy: 'automated-required', preflight: 'yes' as unknown as boolean },
+    }),
+    { code: 'invalid_op' },
+  )
+})
+
+test('mid-flight removeCheck/addCheck preserves sign-off for completed tasks, retryTasks works from approved, and start unblocks alongside pending', async () => {
+  const storage = memoryStorage(); const store = createStore(storage, location)
+  let r = await store.create('Midflight sign-off')
+  r = await store.mutate(r.id, r.revision, { type: 'addTask', title: 'Task 1', allowedPaths: ['src/a.ts'] })
+  r = await store.mutate(r.id, r.revision, { type: 'addTask', title: 'Task 2', allowedPaths: ['src/b.ts'] })
+  r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'old', name: 'Old check', command: 'npm run old' } })
+  r = await store.approve(r.id, r.revision, async () => {})
+  r = await store.mutate(r.id, r.revision, { type: 'start' })
+  const t1 = r.tasks[0].id; const t2 = r.tasks[1].id
+  // Task 1 builds, passes 'old', gets approved & completed
+  const b1 = await store.createRun({ recordID: r.id, taskID: t1, role: 'builder', stage: 'build', sessionID: 's1', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-29T10:00:00Z', endedAt: '2026-11-29T10:00:01Z', report: { outcome: 'done', summary: 'ok', checks: [] } })
+  const e1Old = await store.createEvidence({ recordID: r.id, taskID: t1, checkID: 'old', buildRunID: b1.id, result: 'passed', source: 'adapter', screenshots: [], startedAt: 1, endedAt: 2, durationMs: 1 })
+  const r1 = await store.createRun({ recordID: r.id, taskID: t1, role: 'reviewer', stage: 'review', sessionID: 's2', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-29T10:00:02Z', endedAt: '2026-11-29T10:00:03Z', evidenceIDs: [e1Old.id], report: { verdict: 'approve', summary: 'ok', findings: [], inspected: [] } })
+  r = await store.write(r.id, r.revision, next => {
+    next.phase = 'interrupted'; next.interruptReason = 'escalated: fix cycles exhausted'
+    next.tasks[0].status = 'completed'
+    next.tasks[1].status = 'running' // interrupted while running -> updateTaskScope must still work
+  })
+  // updateTaskScope works on interrupted task even if its status was 'running'
+  r = await store.mutate(r.id, r.revision, { type: 'updateTaskScope', taskID: t2, allowedPaths: ['src/b.ts', 'src/shared.ts'] })
+  assert.deepEqual(r.tasks[1].allowedPaths, ['src/b.ts', 'src/shared.ts'])
+  // Put back to interrupted to test mid-flight addCheck exemptReviewIDs + removeCheck
+  r = await store.write(r.id, r.revision, next => {
+    next.phase = 'interrupted'; next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2
+  })
+  r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'new', name: 'New check', command: 'npm test' } })
+  assert.deepEqual(r.checks.find(c => c.id === 'new')?.exemptReviewIDs, [r1.id])
+  r = await store.mutate(r.id, r.revision, { type: 'removeCheck', checkID: 'old' })
+  // Re-approve -> phase is 'approved'; retryTasks with hint must work directly from 'approved'
+  r = await store.approve(r.id, r.revision, async () => {})
+  assert.equal(r.phase, 'approved')
+  r = await store.mutate(r.id, r.revision, { type: 'retryTasks', taskID: t2, hint: 'Use src/shared.ts' })
+  assert.equal(r.phase, 'running'); assert.equal(r.tasks[1].status, 'pending'); assert.equal(r.tasks[1].retryHint, 'Use src/shared.ts')
+  // Task 2 builds, passes 'new', gets approved -> signOff succeeds even though Task 1 only had evidence for removed 'old'
+  const b2 = await store.createRun({ recordID: r.id, taskID: t2, role: 'builder', stage: 'build', sessionID: 's3', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-29T10:01:00Z', endedAt: '2026-11-29T10:01:01Z', report: { outcome: 'done', summary: 'ok', checks: [] } })
+  const e2New = await store.createEvidence({ recordID: r.id, taskID: t2, checkID: 'new', buildRunID: b2.id, result: 'passed', source: 'adapter', screenshots: [], startedAt: 3, endedAt: 4, durationMs: 1 })
+  await store.createRun({ recordID: r.id, taskID: t2, role: 'reviewer', stage: 'review', sessionID: 's4', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-29T10:01:02Z', endedAt: '2026-11-29T10:01:03Z', evidenceIDs: [e2New.id], report: { verdict: 'approve', summary: 'ok', findings: [], inspected: [] } })
+  r = await store.write(r.id, r.revision, next => { next.tasks[1].status = 'completed' })
+  const signed = await store.signOff(r.id, r.revision, async () => {})
+  assert.equal(signed.phase, 'completed')
+
+  // start from approved unblocks blocked tasks even when another task is pending
+  let r2 = await store.create('Mixed start')
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'addTask', title: 'Pending task' })
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'addTask', title: 'Blocked task' })
+  r2 = await store.write(r2.id, r2.revision, next => { next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2 })
+  r2 = await store.approve(r2.id, r2.revision, async () => {})
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'start' })
+  assert.deepEqual(r2.tasks.map(t => [t.status, t.fixCycles]), [['pending', 0], ['pending', 0]])
+})
+
+test('interrupted records allow mid-flight check edits, updateTaskScope, retryTasks hint, and preserve completed tasks', async () => {
+  const storage = memoryStorage(); const store = createStore(storage, location)
+  let r = await store.create('Midflight')
+  r = await store.mutate(r.id, r.revision, { type: 'addTask', title: 'Done task', allowedPaths: ['src/a.ts'] })
+  r = await store.mutate(r.id, r.revision, { type: 'addTask', title: 'Blocked task', allowedPaths: ['src/b.ts'] })
+  r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'bad', name: 'Bad check', command: 'npm run typo' } })
+  r = await store.approve(r.id, r.revision, async () => {})
+  r = await store.write(r.id, r.revision, next => {
+    next.phase = 'interrupted'; next.interruptReason = 'escalated: fix cycles exhausted'
+    next.tasks[0].status = 'completed'
+    next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2
+  })
+  const beforePlanRev = r.planRevision
+
+  // Fix typo'd check on interrupted record -> transitions to draft, bumps planRevision, keeps Task 1 completed
+  r = await store.mutate(r.id, r.revision, { type: 'removeCheck', checkID: 'bad' })
+  assert.equal(r.phase, 'draft'); assert.equal(r.planRevision, beforePlanRev + 1); assert.equal(r.tasks[0].status, 'completed'); assert.equal(r.interruptReason, undefined)
+  r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'good', name: 'Good check', command: 'npm test' } })
+
+  // Widen task 2 scope via updateTaskScope
+  r = await store.mutate(r.id, r.revision, { type: 'updateTaskScope', taskID: r.tasks[1].id, allowedPaths: ['src/b.ts', 'src/types.ts'] })
+  assert.deepEqual(r.tasks[1].allowedPaths, ['src/b.ts', 'src/types.ts'])
+
+  // Re-approve and start -> auto-unblocks blocked Task 2 while keeping Task 1 completed
+  r = await store.approve(r.id, r.revision, async () => {})
+  r = await store.mutate(r.id, r.revision, { type: 'start' })
+  assert.equal(r.phase, 'running'); assert.equal(r.tasks[0].status, 'completed'); assert.equal(r.tasks[1].status, 'pending'); assert.equal(r.tasks[1].fixCycles, 0)
+
+  // Retry with human steering hint stores retryHint (max 1000 chars) and clears it when omitted
+  r = await store.write(r.id, r.revision, next => { next.phase = 'interrupted'; next.tasks[1].status = 'blocked' })
+  await assert.rejects(store.mutate(r.id, r.revision, { type: 'retryTasks', taskID: r.tasks[1].id, hint: 'x'.repeat(1001) }), { code: 'limit_exceeded' })
+  r = await store.mutate(r.id, r.revision, { type: 'retryTasks', taskID: r.tasks[1].id, hint: 'Use mock fetch instead of live network' })
+  assert.equal(r.tasks[1].retryHint, 'Use mock fetch instead of live network')
+  r = await store.write(r.id, r.revision, next => { next.phase = 'interrupted'; next.tasks[1].status = 'blocked' })
+  r = await store.mutate(r.id, r.revision, { type: 'retryTasks', taskID: r.tasks[1].id })
+  assert.equal(r.tasks[1].retryHint, undefined)
+
+  // Clear task scope -> deletes allowedPaths
+  r = await store.write(r.id, r.revision, next => { next.phase = 'interrupted'; next.tasks[1].status = 'pending' })
+  r = await store.mutate(r.id, r.revision, { type: 'updateTaskScope', taskID: r.tasks[1].id })
+  assert.equal(r.tasks[1].allowedPaths, undefined)
 })

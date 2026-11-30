@@ -129,7 +129,7 @@ test('withdraw matches host requests, ignores late Allow and isolates a fresh to
   assert.equal(failureMessage(invalid), 'Check "Legacy" contains unsupported characters or settings; remove and re-add it.')
 })
 async function setup(ctx: Plugin.Context) {
-  return setupPlugin({ ...ctx, session: { ...ctx.session, update: async () => {} }, command: { transform: async () => ({ dispose: async () => {} }) }, tool: { transform: async () => ({ dispose: async () => {} }) } } as unknown as Plugin.Context)
+  return setupPlugin({ ...ctx, session: { ...ctx.session, update: async () => {} }, command: ctx.command ?? { transform: async () => ({ dispose: async () => {} }) }, tool: ctx.tool ?? { transform: async () => ({ dispose: async () => {} }) } } as unknown as Plugin.Context)
 }
 test('setup logs reconciliation errors and continues; non-draft approval never prompts', async t => {
   const logs = t.mock.method(console, 'error', () => {})
@@ -298,8 +298,8 @@ test('setup inert; persist precedes events; approval denial safe; probe exact in
   assert.equal((await handlers.probeWorkerSession({ parentSessionID: 'parent', model: { ...model, id: 'unknown' } }, context)).type, 'invalid_op')
   await handlers.probeWorkerSession({ parentSessionID: 'parent', model }, context)
   const input = sessions[0] as any; assert.deepEqual(input.model, model); assert.equal(input.parentID, 'parent')
-  for (const action of ['edit', 'write', 'shell', approveAction]) assert.ok(input.permissions.some((rule: any) => rule.action === action && rule.resource === '*' && rule.effect === 'deny'))
-  assert.equal(input.permissions.length, 16)
+  for (const action of ['edit', 'write', 'patch', 'apply_patch', 'multiedit', 'shell', approveAction]) assert.ok(input.permissions.some((rule: any) => rule.action === action && rule.resource === '*' && rule.effect === 'deny'))
+  assert.equal(input.permissions.length, 19)
   assert.ok(input.permissions.some((rule: any) => rule.action === 'relay.verify' && rule.effect === 'deny'))
   for (const action of ['subagent', 'question', 'relay.signoff']) assert.ok(input.permissions.some((rule: any) => rule.action === action && rule.resource === '*' && rule.effect === 'deny'))
   assert.ok(input.permissions.some((rule: any) => rule.action === 'shell' && rule.resource === '*opencode*' && rule.effect === 'deny'))
@@ -475,4 +475,47 @@ test('create validates session; post-prompt abort still approves; probe read fai
   await assert.rejects(handlers.probeWorkerSession({ ...request, model: { id: 'model', providerID: 'test' } }, context), /child.*created/)
   assert.equal((await handlers.probeWorkerSession({ ...request, model: { id: 'model', providerID: 'test' } }, context)).type, 'invalid_op')
   assert.equal(creates, 1)
+})
+test('background plan approval (autoStart false) and sign-off/manual denial notify parent session', async t => {
+  t.mock.method(console, 'error', () => {})
+  const storage = memoryStorage(); let handlers: any; let promptHook: any; const tools = new Map<string, any>()
+  const synthetics: any[] = []; let mode: 'allow' | 'deny' = 'allow'
+  const ctx = {
+    storage,
+    options: { autoStart: false, roles: { builder: { providerID: 'test', id: 'build' }, reviewer: { providerID: 'test', id: 'review' } } },
+    location: { directory: '/project', project: { id: 'project' } },
+    model: { list: async () => ({ data: [{ id: 'build', providerID: 'test', capabilities: { tools: true, input: ['text'] } }, { id: 'review', providerID: 'test', capabilities: { tools: true, input: ['text'] } }] }) },
+    command: { transform: async () => ({ dispose: async () => {} }) },
+    tool: { transform: async (fn: any) => { fn({ add: (item: any) => { tools.set(item.id ?? item.name, item) } }); return { dispose: async () => {} } } },
+    permission: {
+      hook: async () => ({ dispose: async () => {} }),
+      assert: async () => { if (mode === 'deny') throw { _tag: 'Permission.DeclinedError' } },
+    },
+    session: {
+      update: async () => {},
+      hook: async (name: string, fn: any) => { if (name === 'prompt') promptHook = fn; return { dispose: async () => {} } },
+      get: async () => ({ projectID: 'project', location: { directory: '/project' } }),
+      synthetic: async (input: any) => { synthetics.push(input) },
+    },
+    rpc: { register: async (_: unknown, value: unknown) => { handlers = value; return { dispose: async () => {}, events: { emit: async () => {} } } } },
+  } as unknown as Plugin.Context
+  const dispose = await setup(ctx)
+  const context = { error: (type: string, message: string, data: unknown) => ({ type, message, data }) }
+  let record = await handlers.createRecord({ title: 'BgAlerts', sessionID: 'parent' }, context)
+  record = await handlers.mutate({ recordID: record.id, expectedRevision: record.revision, op: { type: 'addTask', title: 'Task 1' } }, context)
+  // Plan approval via relay_plan_submit with autoStart: false notifies parent to run /relay-start
+  await tools.get('relay_plan_submit').execute({}, { sessionID: 'parent' })
+  await tick()
+  assert.ok(synthetics.some(s => s.sessionID === 'parent' && /autoStart is off/.test(s.text) && /\/relay-start/.test(s.text)))
+  // Sign-off denied via chat /relay-signoff notifies parent
+  const store = createStore(storage, { directory: '/project', projectID: 'project' })
+  const current = await store.get(record.id)
+  const ready = { ...current, phase: 'running' as const, revision: current.revision + 1, tasks: [{ ...current.tasks[0], status: 'completed' as const }] }
+  await storage.set(`relay/records/project/${record.id}`, ready)
+  mode = 'deny'
+  const input = { sessionID: 'parent', prompt: { text: '/relay-signoff' } }
+  await promptHook(input)
+  await tick()
+  assert.ok(synthetics.some(s => s.sessionID === 'parent' && /Sign-off was denied.*still running/i.test(s.text) && /\/relay-signoff/.test(s.text)))
+  await dispose()
 })

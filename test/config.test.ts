@@ -8,10 +8,11 @@ test('configuration facts, overlays, disable explorer and validation ranges', ()
   assert.equal(Object.keys(candidates(models, 'reviewer')[0]).includes('cost'), false)
   const configured = effectiveConfig({ roles: { explorer: { providerID: 'test', id: 'original' }, planner: { providerID: 'test', id: 'original' } }, limits: { maxRunningTasks: 2 } }, { version: 1, roles: { planner: { providerID: 'test', id: 'model' } }, limits: { maxFixCycles: 0 }, explorer: false, autoStart: false, brainstormFirst: false, widths: [390], updatedAt: 'now' })
   assert.equal(configured.models.planner!.id, 'model'); assert.equal(configured.models.explorer, undefined)
-  assert.deepEqual(configured.limits, { maxRunningTasks: 2, maxFixCycles: 0 }); assert.equal(configured.source, 'saved now'); assert.equal(configured.autoStart, false); assert.equal(configured.brainstormFirst, false)
+  assert.deepEqual(configured.limits, { maxRunningTasks: 2, maxFixCycles: 0, workerTimeoutMs: 1800000 }); assert.equal(configured.source, 'saved now'); assert.equal(configured.autoStart, false); assert.equal(configured.brainstormFirst, false)
   assert.match(configSummary(configured), /brainstorm off/)
-  for (const input of [{ roles: { planner: { providerID: 'test', id: 'unknown' } } }, { roles: { planner: { providerID: 'test', id: 'model', variant: 'bad' } } }, { roles: { reviewer: { providerID: 'test', id: 'text' } } }, { limits: { maxFixCycles: 6 } }, { limits: { maxRunningTasks: 0 } }, { widths: [319] }, { widths: [3841] }, { widths: [320, 400, 500, 600, 700] }, { brainstormFirst: 'yes' as unknown as boolean }]) assert.throws(() => validateSettings(input, models))
-  validateSettings({ roles: { reviewer: { providerID: 'test', id: 'model', variant: 'high' } }, widths: [320, 3840], limits: { maxFixCycles: 0, maxRunningTasks: 4 }, brainstormFirst: false }, models)
+  assert.match(configSummary(configured), /timeout 30m/)
+  for (const input of [{ roles: { planner: { providerID: 'test', id: 'unknown' } } }, { roles: { planner: { providerID: 'test', id: 'model', variant: 'bad' } } }, { roles: { reviewer: { providerID: 'test', id: 'text' } } }, { limits: { maxFixCycles: 6 } }, { limits: { maxRunningTasks: 0 } }, { limits: { workerTimeoutMs: 59999 } }, { limits: { workerTimeoutMs: 3600001 } }, { widths: [319] }, { widths: [3841] }, { widths: [320, 400, 500, 600, 700] }, { brainstormFirst: 'yes' as unknown as boolean }]) assert.throws(() => validateSettings(input, models))
+  validateSettings({ roles: { reviewer: { providerID: 'test', id: 'model', variant: 'high' } }, widths: [320, 3840], limits: { maxFixCycles: 0, maxRunningTasks: 4, workerTimeoutMs: 600000 }, brainstormFirst: false }, models)
   assert.throws(() => validateSettings({ roles: { planner: { providerID: 'test', id: 'model' } } }, [{ ...model, enabled: false }]), /unavailable/)
 })
 test('invalid option settings are errors and ignored by effective summary', () => {
@@ -36,7 +37,10 @@ test('config parser accepts role refs, missing roles and exact M4 limit defaults
   assert.deepEqual(parseConfig(undefined).models, {})
   assert.deepEqual(parseConfig({}).errors, [])
   assert.deepEqual(parseConfig({ roles: { reviewr: { providerID: 'test', id: 'vision' } } }).errors, ['roles.reviewr is not a supported role'])
-  assert.deepEqual(parseConfig({ limits: { maxRunningTasks: '3', maxFixCycles: -1 } }).limits, { maxRunningTasks: 1, maxFixCycles: 2 })
+  assert.deepEqual(parseConfig({ limits: { maxRunningTasks: '3', maxFixCycles: -1 } }).limits, { maxRunningTasks: 1, maxFixCycles: 2, workerTimeoutMs: 1800000 })
+  assert.deepEqual(parseConfig({ limits: { workerTimeoutMs: 5 } }).limits, { maxRunningTasks: 1, maxFixCycles: 2, workerTimeoutMs: 1800000 })
+  assert.ok(parseConfig({ limits: { workerTimeoutMs: 5 } }).errors.some(error => /workerTimeoutMs/.test(error)))
+  assert.equal(parseConfig({ limits: { workerTimeoutMs: 60000 } }).limits.workerTimeoutMs, 60000)
   const valid = parseConfig({ roles: { reviewer: { providerID: 'test', id: 'vision', variant: 'high' } }, limits: { maxRunningTasks: 2, maxFixCycles: 0 }, enableProbe: true })
   assert.equal(valid.models.reviewer?.id, 'vision'); assert.deepEqual(valid.errors, []); assert.equal(valid.enableProbe, true)
   for (const options of [null, [], { roles: [] }, { roles: { planner: 'bad' } }, { roles: { reviewer: { providerID: '', id: 3, variant: false } } }, { limits: null, enableProbe: 'true' }]) assert.ok(parseConfig(options).errors.length)
@@ -57,7 +61,7 @@ async function context(options: object, storage = memoryStorage()) {
   const models = [{ providerID: 'test', id: 'vision', enabled: true, variants: [{ id: 'high' }], capabilities: { tools: true, input: ['text', 'image'] } }]
   const ctx = { options, storage, tool: { transform: async () => ({ dispose: async () => {} }) }, location: { directory: '/project', project: { id: 'project' } }, model: { list: async () => ({ data: models }) }, permission: { hook: async () => ({ dispose: async () => {} }) }, session: {
     get: async () => ({ projectID: 'project', location: { directory: '/project' }, tokens: { input: 4, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }),
-    create: async (input: any) => { creates++; assert.equal(input.permissions.length, 16); assert.ok(input.permissions.every((rule: any) => rule.effect === 'deny')); for (const action of ['edit', 'write', 'shell', 'subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', 'relay.configure', 'relay_plan_add', 'relay_plan_submit', 'relay_plan_cancel', 'relay_status', 'relay_explore', 'relay_config_set']) assert.ok(input.permissions.some((rule: any) => rule.action === action && rule.resource === '*')); assert.ok(input.permissions.some((rule: any) => rule.action === 'shell' && rule.resource === '*opencode*')); return { id: 'child' } },
+    create: async (input: any) => { creates++; assert.equal(input.permissions.length, 19); assert.ok(input.permissions.every((rule: any) => rule.effect === 'deny')); for (const action of ['edit', 'write', 'patch', 'apply_patch', 'multiedit', 'shell', 'subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', 'relay.configure', 'relay_plan_add', 'relay_plan_submit', 'relay_plan_cancel', 'relay_status', 'relay_explore', 'relay_config_set']) assert.ok(input.permissions.some((rule: any) => rule.action === action && rule.resource === '*')); assert.ok(input.permissions.some((rule: any) => rule.action === 'shell' && rule.resource === '*opencode*')); return { id: 'child' } },
     prompt: async (input: any) => { prompts++; assert.match(input.files[0].uri, /^data:image\/png;base64,/); if (fail) throw Error('transport'); await waiting }, wait: async () => {}, context: async () => [{ type: 'assistant', content: [{ type: 'text', text: answer }] }],
   }, rpc: { register: async (_: unknown, value: unknown) => { handlers = value; return { dispose: async () => {}, events: { emit: async () => {} } } } } } as unknown as Plugin.Context
   await setup({ ...ctx, command: { transform: async () => ({ dispose: async () => {} }) } } as unknown as Plugin.Context)
@@ -120,4 +124,25 @@ test('concurrent image probe uses invalid_op and never opens an extra prompt', a
   assert.equal((await c.handlers.probeImage({ parentSessionID: 'parent' }, error)).type, 'invalid_op')
   assert.equal(c.prompts(), 1)
   release(); await first
+})
+test('reviewMode defaults to pragmatic for legacy configs, overlays saved values and rejects invalid values', () => {
+  const model = { providerID: 'test', id: 'model', name: 'Model', status: 'active', capabilities: { tools: true, input: ['text', 'image'] }, limit: { context: 1000 }, variants: [] }
+  // Legacy saved config without reviewMode loads cleanly and defaults to pragmatic
+  const legacy = effectiveConfig({}, { version: 1, roles: { builder: { providerID: 'test', id: 'model' } }, updatedAt: 'legacy' })
+  assert.equal(legacy.reviewMode, 'pragmatic')
+  assert.deepEqual(legacy.errors, [])
+  assert.match(configSummary(legacy), /review pragmatic/)
+
+  // Explicit strict overlay overrides plugin options
+  const strict = effectiveConfig({ reviewMode: 'pragmatic' }, { version: 1, reviewMode: 'strict', updatedAt: 'now' })
+  assert.equal(strict.reviewMode, 'strict')
+  assert.match(configSummary(strict), /review strict/)
+
+  // Invalid reviewMode in options or validateSettings is reported and falls back to pragmatic
+  const invalid = effectiveConfig({ reviewMode: 'pedantic' })
+  assert.ok(invalid.errors.includes('reviewMode must be "pragmatic" or "strict"'))
+  assert.equal(invalid.reviewMode, 'pragmatic')
+  assert.throws(() => validateSettings({ reviewMode: 'pedantic' as unknown as 'pragmatic' }, [model]), /reviewMode must be "pragmatic" or "strict"/)
+  validateSettings({ reviewMode: 'strict' }, [model])
+  validateSettings({ reviewMode: 'pragmatic' }, [model])
 })

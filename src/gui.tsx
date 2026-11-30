@@ -4,7 +4,7 @@ import { RelayRpc, type RelayApi } from './rpc.ts'
 import { isFinalTask, checkScope, type RecordInfo, type Status, type Op, type Owner, type RunInfo, type Check, type Evidence } from './model.ts'
 import { recordView, visibleError, approvalMessage, pendingMessage, signOffMessage, signOffError } from './view.ts'
 import css from './gui.css?inline'
-import { type ConfigReport, type RoleCheck } from './config.ts'
+import { formatTimeout, type ConfigReport, type RoleCheck } from './config.ts'
 import { checkView, evidenceView, canRecordManual, evidenceTitle } from './view.ts'
 import { auditSummary } from './report.ts'
 
@@ -48,6 +48,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
   const [taskTitle, setTaskTitle] = createSignal('')
   const [taskScope, setTaskScope] = createSignal('')
   const [interruptReason, setInterruptReason] = createSignal('')
+  const [retryHint, setRetryHint] = createSignal('')
   const [config, setConfig] = createSignal<ConfigReport>()
   const [configBusy, setConfigBusy] = createSignal(false)
   const [configError, setConfigError] = createSignal('')
@@ -226,12 +227,15 @@ export function RelayPanel(props: { ctx: PluginContext }) {
           <p class="relay-meta">{view().tokens}</p>
           <Show when={view().plannerTokens}><p class="relay-meta">{view().plannerTokens}</p></Show>
         </div>
-        <Show when={view().actions.some(action => action !== 'interrupt' && action !== 'complete') || view().canSignOff}>
+        <Show when={view().actions.some(action => action !== 'interrupt' && action !== 'complete') || view().canRetry || view().canSignOff}>
           <div class="relay-actions">
-            <For each={view().actions.filter(action => action !== 'interrupt' && action !== 'complete')}>{action => <button type="button" classList={{ 'relay-btn-primary': action === 'start' || action === 'resume', 'relay-btn-subtle': action === 'cancel' }} disabled={busy()} onClick={() => mutate({ type: action })}>{action[0].toUpperCase() + action.slice(1)}</button>}</For>
+            <For each={view().actions.filter(action => action !== 'interrupt' && action !== 'complete' && action !== 'cancel')}>{action => <button type="button" classList={{ 'relay-btn-primary': action === 'start' || action === 'resume' }} disabled={busy()} onClick={() => mutate({ type: action })}>{action[0].toUpperCase() + action.slice(1)}</button>}</For>
+            <Show when={view().canRetry}><button type="button" class="relay-btn-primary" disabled={busy()} onClick={async () => { const hint = retryHint().trim(); if (await mutate({ type: 'retryTasks', ...(hint ? { hint } : {}) })) setRetryHint('') }}>Retry blocked</button></Show>
             <Show when={view().canSignOff}><button type="button" class="relay-btn-primary" disabled={busy() || signing()} onClick={() => { void signOff() }}>Sign off</button></Show>
+            <Show when={view().actions.includes('cancel')}><button type="button" class="relay-btn-subtle" disabled={busy()} onClick={() => mutate({ type: 'cancel' })}>Cancel</button></Show>
           </div>
         </Show>
+        <Show when={view().canRetry}><label class="relay-retry-hint">Retry hint (optional)<input maxLength={1000} placeholder="Guidance for the next builder attempt" value={retryHint()} onInput={event => setRetryHint(event.currentTarget.value)} /></label></Show>
         <Show when={view().actions.includes('interrupt')}><form class="relay-interrupt-form" onSubmit={async event => { event.preventDefault(); if (!interruptReason().trim()) return; if (await mutate({ type: 'interrupt', reason: interruptReason().trim() })) setInterruptReason('') }}>
           <label>Interrupt reason<input maxLength={500} value={interruptReason()} onInput={event => setInterruptReason(event.currentTarget.value)} required /></label><button disabled={busy() || !interruptReason().trim()}>Interrupt</button>
         </form></Show>
@@ -247,6 +251,8 @@ export function RelayPanel(props: { ctx: PluginContext }) {
         <Show when={view().tasks.length} fallback={<p class="relay-meta">No tasks yet.</p>}>
           <ul class="relay-tasks"><For each={view().tasks}>{task => {
             const [expanded, setExpanded] = createSignal(false)
+            const [editingScope, setEditingScope] = createSignal(false)
+            const [scopeDraft, setScopeDraft] = createSignal('')
             const isLong = () => task.title.length > 160
             return <li class="relay-task-card" data-status={task.status}>
               <div class="relay-task-head">
@@ -256,6 +262,11 @@ export function RelayPanel(props: { ctx: PluginContext }) {
               <p class="relay-task-title" classList={{ 'relay-clamped': isLong() && !expanded() }}>{task.title}</p>
               <Show when={isLong()}><button type="button" class="relay-link-btn" onClick={() => setExpanded(prev => !prev)}>{expanded() ? 'Show less' : 'Show full prompt'}</button></Show>
               <Show when={task.scope}><p class="relay-chip relay-mono relay-scope">{task.scope}</p></Show>
+              <Show when={view().canAdd}><button type="button" class="relay-link-btn" onClick={() => { setScopeDraft((record()?.tasks.find(item => item.id === task.id)?.allowedPaths ?? []).join(', ')); setEditingScope(prev => !prev) }}>{editingScope() ? 'Close scope' : task.scope ? 'Edit scope' : 'Set scope'}</button></Show>
+              <Show when={editingScope() && view().canAdd}><form class="relay-scope-form" onSubmit={async event => { event.preventDefault(); const paths = scopeDraft().split(',').map(item => item.trim()).filter(Boolean); if (!busy() && await mutate({ type: 'updateTaskScope', taskID: task.id, ...(paths.length ? { allowedPaths: paths } : {}) })) setEditingScope(false) }}>
+                <label>Allowed paths (blank to clear)<input placeholder="src/app.ts, src/styles/**" value={scopeDraft()} onInput={event => setScopeDraft(event.currentTarget.value)} /></label>
+                <div class="relay-actions"><button type="submit" class="relay-btn-sm" disabled={busy()}>Save scope</button><button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={() => setEditingScope(false)}>Cancel</button></div>
+              </form></Show>
               <Show when={task.summary}><div class="relay-report-box"><p class="relay-report" title={task.summary}>{task.summary}</p></div></Show>
               <Show when={task.findings || task.checks}>
                 <div class="relay-task-signals">
@@ -270,6 +281,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
                 <label>Owner role<select value={task.owner?.role ?? ''} aria-describedby={task.status === 'running' ? `relay-owner-${task.id}` : undefined} disabled={busy() || !view().canEdit || task.status === 'running'} onChange={event => { if (event.currentTarget.value) void mutate({ type: 'assignTask', taskID: task.id, owner: { role: event.currentTarget.value as Owner['role'] } }) }}>
                   <option value="" disabled>Unassigned</option><For each={['planner', 'builder', 'reviewer']}>{role => <option value={role}>{role}</option>}</For>
                 </select></label>
+                <Show when={task.status === 'blocked' && view().canRetry}><button type="button" class="relay-btn-subtle" disabled={busy()} onClick={async () => { const hint = retryHint().trim(); if (await mutate({ type: 'retryTasks', taskID: task.id, ...(hint ? { hint } : {}) })) setRetryHint('') }}>Retry task</button></Show>
               </div>
               <Show when={task.status === 'running' || task.owner?.sessionID}>
                 <div class="relay-task-foot">
@@ -300,7 +312,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
               <p class="relay-chip">{check.policy === 'not-applicable' ? checkView(check).label : `Policy: ${check.policy}${checkScope(check) === 'final' ? ' · Final gate' : ''}`}</p>
             </div>
             <p class="relay-code">{check.adapter}: {check.command}</p>
-            <Show when={record()!.phase === 'draft'}><div class="relay-actions"><button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={() => mutate({ type: 'removeCheck', checkID: check.id })}>Remove {check.name}</button></div></Show>
+            <Show when={record()!.phase === 'draft' || record()!.phase === 'interrupted'}><div class="relay-actions"><button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={() => mutate({ type: 'removeCheck', checkID: check.id })}>Remove {check.name}</button></div></Show>
             <For each={check.policy === 'not-applicable' ? [] : record()!.tasks}>{task => {
               const latest = () => evidence().findLast(item => item.taskID === task.id && item.checkID === check.id)
               const item = () => evidenceView(check, latest(), runs(), checkScope(check) === 'final' && !isFinalTask(record()!, task.id))
@@ -313,7 +325,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
             }}</For>
           </li>}</For></ul>
         </Show>
-        <Show when={record()!.phase === 'draft'}><div class="relay-form-card"><form onSubmit={async event => { event.preventDefault(); if (await mutate({ type: 'addCheck', check: { id: crypto.randomUUID(), name: checkName().trim(), command: checkCommand().trim(), adapter: checkAdapter(), policy: checkPolicy(), ...(checkScopeValue() === 'final' ? { scope: 'final' } : {}), ...(checkPolicy() === 'not-applicable' ? { reason: checkReason().trim() } : {}) } })) { setCheckName(''); setCheckCommand(''); setCheckReason(''); setCheckScopeValue('task') } }}>
+        <Show when={record()!.phase === 'draft' || record()!.phase === 'interrupted'}><div class="relay-form-card"><form onSubmit={async event => { event.preventDefault(); if (await mutate({ type: 'addCheck', check: { id: crypto.randomUUID(), name: checkName().trim(), command: checkCommand().trim(), adapter: checkAdapter(), policy: checkPolicy(), ...(checkScopeValue() === 'final' ? { scope: 'final' } : {}), ...(checkPolicy() === 'not-applicable' ? { reason: checkReason().trim() } : {}) } })) { setCheckName(''); setCheckCommand(''); setCheckReason(''); setCheckScopeValue('task') } }}>
           <div class="relay-form-grid">
             <label>Check name<input maxLength={120} required value={checkName()} onInput={event => setCheckName(event.currentTarget.value)} /></label>
             <label>Check command<input maxLength={160} required value={checkCommand()} onInput={event => setCheckCommand(event.currentTarget.value)} /></label>
@@ -358,7 +370,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
       <Show when={config()}>
         <div class="relay-config-summary">
           <Show when={config()!.summary}><span>{config()!.summary}</span></Show>
-          <span>Limits: {config()!.limits.maxRunningTasks} running tasks, {config()!.limits.maxFixCycles} fix cycles</span>
+          <span>Limits: {config()!.limits.maxRunningTasks} running tasks, {config()!.limits.maxFixCycles} fix cycles{config()!.reviewMode ? ` · Review mode: ${config()!.reviewMode}` : ''} · Worker timeout: {formatTimeout(config()!.limits.workerTimeoutMs)}</span>
         </div>
         <div class="relay-role-grid">
           <For each={config()!.roles}>{role => <div class="relay-role-card" data-state={roleState(role)}>

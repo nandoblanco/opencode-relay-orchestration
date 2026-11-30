@@ -9,9 +9,9 @@
 
 *Note: Previews were rendered in headless Chromium via Playwright from the plugin's actual Desktop (`dist/gui-experimental.cjs`) and TUI (`src/tui.ts`) UI code using synthetic fixture data and a simulated host frame, rather than captured from a live OpenCode window or terminal.*
 
-## OpenCode Desktop Support
+## OpenCode Desktop, TUI & Mobile Support
 
-**Available in OpenCode Desktop as well as the TUI.** Inspect active Relay records, tasks, verification checks, evidence, approvals, role validation, and redacted audit summaries in a persistent `Relay` side panel (`opencode-relay-orchestration:relay-status`), or trigger `/relay-status` from the slash menu and command palette without spending a model turn.
+**Available in OpenCode Desktop, TUI, and Mobile chat.** Inspect active Relay records, tasks, verification checks, evidence, approvals, role validation, and redacted audit summaries in a persistent `Relay` side panel (`opencode-relay-orchestration:relay-status`), trigger zero-token TUI commands via `/relay-*` or `Ctrl+P`, or run all 23 `/relay*` slash commands directly from Desktop, CLI, or plain-text Mobile chat (`ctx.session.hook('prompt')`).
 
 One global OpenCode V2 plugin entry loads the server hooks, agent tools, TUI panel, and Desktop side panel together. Installing the plugin does not start tasks, prompt models, or create records until you invoke `/relay`, `/relay-configure`, or create a record explicitly; see [Installation](#installation) for setup.
 
@@ -34,15 +34,17 @@ Multi-model coding workflows often start as custom slash prompts or `AGENTS.md` 
 | Feature | Details |
 | :--- | :--- |
 | Role-based multi-model routing | Assign distinct models and optional variants to `planner`, `builder`, `reviewer` (image-input required), and optional read-only `explorer` |
-| Interactive setup (`/relay-configure`) | Queries enabled OpenCode models and image capabilities, asks all 10 setup questions in one batched `question` prompt (4 roles + 6 settings), and saves to plugin storage (`relay/config`) behind a `relay.configure` permission gate |
+| Interactive setup (`/relay-configure`) | Queries enabled OpenCode models and image capabilities, asks all 12 setup questions in one batched `question` prompt (4 roles + 8 settings, including `reviewMode` and inactivity timeout), and saves to plugin storage (`relay/config`) behind a `relay.configure` permission gate |
 | Brainstorm-first planning (`/relay <task>`) | Enabled by default (`brainstormFirst: true`): runs Phase 1 read-only exploration, 2-3 approaches with tradeoffs/risks/non-goals, and `question` alignment before any `relay_plan_add` or `relay_plan_submit` calls (if you supply a concrete plan or ask to skip brainstorming, flags concrete risks/gaps and asks one `Draft as-is` vs `Adjust plan` confirmation instead of inventing competing approaches) |
 | Revision-bound plan approvals | Plans (`tasks`, `allowedPaths`, `checks`) are approved at a specific `planRevision` through OpenCode's native `relay.approve` permission prompt and can be withdrawn cleanly while pending |
-| Automated build, verify, review, fix cycles | Isolated builder sessions execute tasks, plugin-run verification checks execute `command` or `playwright` suites, and read-only reviewer sessions report `approve` or `changes` up to `maxFixCycles` |
-| Per-task & final-gate checks | Checks default to `scope: "task"` (run after each task build) or set `scope: "final"` to defer until the final task review; sign-off enforces freshness against every task's latest build |
+| Automated build, verify, review, fix cycles | Isolated builder sessions execute tasks, plugin-run verification checks execute `command` or `playwright` suites, and read-only reviewer sessions report `approve` or `changes` up to `maxFixCycles` with a plugin-verified changed-file manifest, fix-cycle re-review ratchet, configurable `reviewMode` (`pragmatic` auto-approves minor-only findings; `strict` blocks), one-shot recovery nudges, and a resettable inactivity watchdog |
+| Per-task, preflight & final-gate checks | Checks default to `scope: "task"` (run after each task build), support opt-in `preflight: true` on task checks to verify read-only preconditions before build 1, or set `scope: "final"` to defer until the final task review; sign-off enforces freshness against every task's latest build |
+| Deadlock recovery & mid-flight edits | `/relay-retry [task# | all] [hint]` (and GUI **Retry hint** + **Retry blocked** / **Retry task** buttons) unblocks tasks, resets `fixCycles`, and injects a one-time human steering hint; `/relay-resume` auto-retries blocked tasks when no pending work remains; `addCheck`, `removeCheck`, and `/relay-set-task-scope` work on `interrupted` records while preserving completed tasks |
+| Actionable parent-chat alerts | Automatically steers the parent session (`ctx.session.synthetic`) on every stop, escalation, server restart, ready-for-sign-off state, sign-off completion, and background approval/sign-off/manual outcome with sanitized root-cause details and tailored recovery `Options:` commands |
 | Structural builder file-scope gate (`allowedPaths`) | Up to 20 repo-relative paths or globs per task structurally deny `edit`, `write`, `patch`, `apply_patch`, and `multiedit` calls outside scope via `ctx.permission.hook('evaluate')` |
-| Screenshot hashing & attachment caps | Playwright checks collect fresh PNGs under `screenshotDir` (default `.screenshots`), SHA-256 hash them, fail loudly above 8 files or 12 MiB per check, and escalate reviews above 12 files or 16 MiB combined |
+| Screenshot hashing & attachment caps | Playwright checks collect fresh PNGs under `screenshotDir` (default `.screenshots`), SHA-256 hash them, fail loudly above 40 files or 50 MiB per check, and escalate reviews above 40 files or 50 MiB combined |
 | Redacted Audit & Markdown export | Inspect related records, worker token totals, planner session token delta, evidence, and reviews in TUI (`/relay-audit`, `/relay-export`) or Desktop (`Export Markdown` / `Copy Markdown`), with local path redaction |
-| OpenCode TUI & Desktop GUI parity | Native OpenTUI panel (`src/tui.ts`) and Desktop side panel (`src/gui.tsx`, bundled to `dist/gui-experimental.cjs`) backed by `RelayRpc` (`src/rpc.ts`) |
+| Full Desktop, TUI & Mobile parity | Native OpenTUI panel (`src/tui.ts`, 22 commands), Desktop side panel (`src/gui.tsx`, bundled to `dist/gui-experimental.cjs`), and 23 chat slash commands registered in both `ctx.command.transform` and `ctx.session.hook('prompt')` |
 
 ## Installation
 
@@ -70,12 +72,14 @@ Add `@nandoblanco/opencode-relay-orchestration` to `"plugins"` in the global `~/
 			"options": {
 				"limits": {
 					"maxRunningTasks": 1,
-					"maxFixCycles": 2
+					"maxFixCycles": 2,
+					"workerTimeoutMs": 1800000
 				},
 				"widths": [1280, 390],
 				"autoStart": true,
 				"explorer": true,
 				"brainstormFirst": true,
+				"reviewMode": "pragmatic",
 				"enableProbe": false
 			}
 		}
@@ -104,10 +108,10 @@ npm run build
 
 Relay ships with no hardcoded default models. Configure at least `builder` and `reviewer` before running `/relay` (either with `/relay-configure` or static `options.roles` in `opencode.jsonc`). Leaving `planner` unset runs planning on your current session model; leaving `explorer` unset omits `relay_explore`.
 
-Run `/relay-configure` inside an OpenCode session. Relay queries your currently enabled models and presents one batched `question` prompt containing 10 questions (4 role assignments + 6 settings):
+Run `/relay-configure` inside an OpenCode session. Relay queries your currently enabled models and presents one batched `question` prompt containing 12 questions (4 role assignments + 8 settings):
 
 1. **Roles**: `planner`, `builder`, `reviewer` (image-capable models only), and `explorer`, each offering top 3 recommended candidates plus write-in support and optional variants.
-2. **Settings**: fix cycle limit (`0` to `5`), Playwright screenshot widths (`1` to `4` integers from `320` to `3840`), `autoStart` (`true`/`false`), parallel tasks (`1` to `4`), `explorer` (`true`/`false`), and `brainstormFirst` (`true`/`false`).
+2. **Settings**: fix cycle limit (`0` to `5`), Playwright screenshot widths (`1280, 390 (Recommended)` default, presets, or write-in `1` to `4` integers from `320` to `3840`), `autoStart` (`true`/`false`), parallel tasks (`1` to `4`), `explorer` (`true`/`false`), `brainstormFirst` (`true`/`false`), `reviewMode` (`pragmatic` default / `strict`), and worker inactivity timeout (`1` to `60` minutes, default `30`, saved as `limits.workerTimeoutMs`).
 
 Confirmed settings are validated by `validateSettings()` and persisted to plugin storage (`relay/config`) behind the `relay.configure` permission prompt.
 
@@ -117,10 +121,12 @@ Confirmed settings are validated by `validateSettings()` and persisted to plugin
 2. **Draft plan**: Once you confirm direction (or immediately when `brainstormFirst` is `false` and requirements are clear), the planner adds tasks (strings or `{ title, allowedPaths }`) and verification checks with `relay_plan_add`.
 3. **Approve plan**: Calling `relay_plan_submit` opens OpenCode's native `relay.approve` permission prompt pinned to the exact `planRevision`. Unneeded drafts can be closed with `relay_plan_cancel`, and pending requests can be withdrawn via `/relay-withdraw` or the GUI.
 4. **Build, verify, review**:
-   - Builders run in isolated child sessions with `subagent`, `question`, `relay.*`, and `*opencode*` shell commands denied. Tasks with `allowedPaths` also block out-of-scope edits structurally.
-   - Applicable checks run after each build (`scope: "task"` per task, `scope: "final"` on the final task review). Playwright checks collect fresh PNGs under `screenshotDir` (default `.screenshots`), SHA-256 hash them, and attach them to the reviewer prompt.
-   - Reviewers run read-only (`edit`, `write`, `shell`, `subagent`, `question`, `relay.*` denied), inspect every attached screenshot by exact filename, and verify required widths (`[1280, 390]` by default) on UI changes.
-   - `changes` verdicts increment `fixCycles` and re-queue the builder up to `maxFixCycles`; exceeding the cap or receiving a `blocked` build interrupts the record for human intervention.
+   - Optional `preflight: true` task checks run before build 1 to fail fast on dirty preconditions without wasting a build+review cycle.
+   - Builders run in isolated child sessions with `subagent`, `question`, `relay.*`, and `*opencode*` shell commands denied, monitored by a resettable inactivity watchdog (`limits.workerTimeoutMs`, default 30m). Tasks with `allowedPaths` also block out-of-scope edits structurally.
+   - Applicable checks run after each build (`scope: "task"` per task, `scope: "final"` on the final task review), preserving head + tail failure output (`clipOutput`) plus `reason` and `exitCode` for builder retries. Playwright checks collect fresh PNGs under `screenshotDir` (default `.screenshots`), SHA-256 hash them, and attach them to the reviewer prompt.
+   - Reviewers run read-only (`edit`, `write`, `patch`, `apply_patch`, `multiedit`, `shell`, `subagent`, `question`, `relay.*` denied), receive a plugin-verified changed-file manifest (`relay/manifests/...`) highlighting out-of-scope edits, inspect every attached screenshot by exact filename, and verify required widths (`[1280, 390]` by default) without demanding saved PNG counts above Relay's 40-PNG cap.
+   - On fix cycle 1+, a re-review ratchet rule restricts reviewers to prior findings, regressions in the changed-file manifest, and out-of-scope edits. In `pragmatic` mode (default), minor-only `changes` verdicts auto-approve while preserving minor notes in the audit log; `changes` with major findings (or any `changes` in `strict` mode) increment `fixCycles` and re-queue the builder up to `maxFixCycles`.
+   - Whenever Relay stops, escalates, restarts, finishes a background approval/sign-off/manual prompt, or becomes ready for sign-off, it steers the parent chat session (`ctx.session.synthetic`) with sanitized root-cause details and tailored recovery `Options:` commands (`/relay-retry`, `/relay-resume`, `/relay-set-task-scope`, `/relay-manual-verify`, `/relay-signoff`, `/relay-configure`).
 5. **Sign off**: Once all tasks are `completed` and every applicable check has fresh `passed` or authorized `manually verified` evidence included in an approving review, sign off via the Desktop **Sign off** button or TUI `/relay-signoff` (`relay.signoff` permission prompt).
 
 ### Zero-Token TUI & Desktop GUI Commands
@@ -131,31 +137,36 @@ Confirmed settings are validated by `validateSettings()` and persisted to plugin
 
 ## Commands Reference
 
+All 23 chat slash commands are registered in both `ctx.command.transform` (Desktop and CLI `/` picker) and `ctx.session.hook('prompt')` (plain-text Mobile chat and multi-line `/relay` prompts).
+
 ### Server Slash Commands (LLM-Guided)
 
 | Command | Description |
 | :--- | :--- |
 | `/relay <task>` | Verify `builder` and `reviewer` models are configured (failing fast to `/relay-configure` if missing), create a `draft` Relay record, switch to `roles.planner` when set, brainstorm first (when `brainstormFirst` is enabled), and draft/submit a plan for human approval |
-| `/relay-configure` | Discover enabled OpenCode models and image capabilities, run the 10-question batched setup prompt, and save validated settings via `relay_config_set` |
+| `/relay-configure` | Discover enabled OpenCode models and image capabilities, run the 12-question batched setup prompt, and save validated settings via `relay_config_set` |
 
-### TUI & Desktop Panel Commands (Zero-Token)
+### TUI, Desktop & Chat Parity Commands
 
 | Command | UI Availability | Description |
 | :--- | :--- | :--- |
-| `/relay-status` | TUI & Desktop | Open the Relay status panel showing active record, tasks, checks, evidence, approvals, and role validation |
-| `/relay-audit` | TUI *(GUI Audit section)* | Show related records, run counts, token totals, and latest review verdicts |
-| `/relay-export` | TUI *(GUI Export/Copy)* | Write a redacted Markdown audit report to `<project>/.relay/reports/relay-<id8>.md` |
-| `/relay-validate-config` | TUI *(GUI Validate button)* | Validate configured role models, variants, tools, and image capabilities without prompting a model |
-| `/relay-probe-image` | TUI *(GUI Probe button)* | Explicitly run a one-pixel vision probe against the configured `reviewer` model (only when `enableProbe: true`) |
-| `/relay-new` | TUI *(GUI New record)* | Create a new `draft` Relay record without starting work |
-| `/relay-add-task` | TUI *(GUI Draft form)* | Add a task (with optional comma-separated `allowedPaths`) to the active draft |
-| `/relay-assign-task` | TUI *(GUI Task owner)* | Assign an owner role (`planner`, `builder`, `reviewer`) and optional session ID to a non-running task |
-| `/relay-add-check` / `/relay-remove-check` | TUI *(GUI Verification form)* | Add or remove a `command` or `playwright` verification check (`automated-required`, `manual-allowed`, or `not-applicable`; scope `task` or `final`) in `draft` |
-| `/relay-approve` / `/relay-withdraw` | TUI *(GUI Approvals)* | Request revision-bound `relay.approve` plan approval or withdraw a pending approval request |
-| `/relay-start` / `/relay-interrupt` / `/relay-resume` | TUI *(GUI Phase actions)* | Explicitly start an approved record, interrupt a running record with a reason, or resume an interrupted record |
-| `/relay-manual-verify` | TUI *(GUI Evidence action)* | Request `relay.verify` permission to record a manual verification note for an `unverified` `manual-allowed` check |
-| `/relay-signoff` / `/relay-complete` | TUI *(GUI Sign off button)* | Request `relay.signoff` permission to complete the record after all tasks and checks satisfy sign-off freshness |
-| `/relay-cancel` / `/relay-close` | TUI *(GUI Cancel / close tab)* | Cancel the active Relay record or close the TUI panel and return focus to the composer |
+| `/relay-status` | TUI, Desktop & Chat | Open the Relay status panel (or return status in chat) showing active record, tasks, checks, evidence, approvals, and role validation |
+| `/relay-audit` | TUI, Desktop & Chat | Show related records, run counts, token totals, and latest review verdicts |
+| `/relay-export` | TUI, Desktop & Chat | Write a redacted Markdown audit report to `<project>/.relay/reports/relay-<id8>.md` |
+| `/relay-validate-config` | TUI, Desktop & Chat | Validate configured role models, variants, tools, and image capabilities without prompting a model |
+| `/relay-probe-image` | TUI, Desktop & Chat | Explicitly run a one-pixel vision probe against the configured `reviewer` model (only when `enableProbe: true`) |
+| `/relay-new` | TUI, Desktop & Chat | Create a new `draft` Relay record without starting work |
+| `/relay-add-task` | TUI, Desktop & Chat | Add a task (with optional comma-separated `allowedPaths`) to the active draft |
+| `/relay-set-task-scope` | TUI, Desktop & Chat | Update or clear `allowedPaths` on a task in `draft` or `interrupted` records (GUI inline **Set scope** / **Edit scope**) |
+| `/relay-set-task-status` | Chat *(GUI Task status select)* | Set a task status (`pending`, `running`, `completed`, `blocked`); moving `blocked -> pending` resets `fixCycles` and clears stale owner |
+| `/relay-assign-task` | TUI, Desktop & Chat | Assign an owner role (`planner`, `builder`, `reviewer`) and optional session ID to a non-running task |
+| `/relay-add-check` / `/relay-remove-check` | TUI, Desktop & Chat | Add or remove a `command` or `playwright` verification check (`automated-required`, `manual-allowed`, or `not-applicable`; scope `task` or `final`; optional `preflight: true` on task checks) in `draft` or `interrupted` |
+| `/relay-approve` / `/relay-withdraw` | TUI, Desktop & Chat | Request revision-bound `relay.approve` plan approval or withdraw a pending approval request |
+| `/relay-start` / `/relay-interrupt` / `/relay-resume` | TUI, Desktop & Chat | Explicitly start an approved record (auto-unblocking blocked tasks), interrupt a running record with a reason, or resume an interrupted record (auto-retrying blocked tasks when no pending work remains) |
+| `/relay-retry` | TUI, Desktop & Chat | `/relay-retry [task# \| all] [hint]` unblocks blocked task(s), resets `fixCycles`, attaches an optional one-time steering hint, and resumes immediately (works from `interrupted`, `approved`, or deadlocked `running`) |
+| `/relay-manual-verify` | TUI, Desktop & Chat | Request `relay.verify` permission to record a manual verification note for an `unverified` `manual-allowed` check |
+| `/relay-signoff` / `/relay-complete` | TUI, Desktop & Chat | Request `relay.signoff` permission to complete the record after all tasks and checks satisfy sign-off freshness (`/relay-complete` is TUI alias) |
+| `/relay-cancel` / `/relay-close` | TUI, Desktop & Chat | Cancel the active Relay record or close the TUI panel and return focus to the composer (`/relay-close` is TUI only) |
 
 ## Keyboard Shortcuts
 
@@ -171,18 +182,18 @@ Confirmed settings are validated by `validateSettings()` and persisted to plugin
 
 `src/config.ts` resolves effective settings by merging static plugin options from `opencode.jsonc` (`parseConfig`) with persisted settings stored in OpenCode plugin storage under `relay/config` (`effectiveConfig`):
 
-1. Static options (`roles`, `limits`, `widths`, `autoStart`, `explorer`, `brainstormFirst`, `enableProbe`) supply defaults (`maxRunningTasks: 1`, `maxFixCycles: 2`, `widths: [1280, 390]`, `autoStart: true`, `explorer: true`, `brainstormFirst: true`, `enableProbe: false`).
+1. Static options (`roles`, `limits`, `widths`, `autoStart`, `explorer`, `brainstormFirst`, `reviewMode`, `enableProbe`) supply defaults (`maxRunningTasks: 1`, `maxFixCycles: 2`, `workerTimeoutMs: 1800000`, `widths: [1280, 390]`, `autoStart: true`, `explorer: true`, `brainstormFirst: true`, `reviewMode: "pragmatic"`, `enableProbe: false`).
 2. Saved `relay/config` values override static options. Setting `explorer: false` strips `models.explorer` from the effective configuration.
-3. `candidates()` filters enabled OpenCode models that support `tools`, are not `deprecated`, and (for `reviewer`) declare `image` input. `validateSettings()` validates every role model, variant, limit (`maxFixCycles` `0..5`, `maxRunningTasks` `1..4`), width (`1..4` integers in `320..3840`), and boolean toggle before `relay.configure` approval.
+3. `candidates()` filters enabled OpenCode models that support `tools`, are not `deprecated`, and (for `reviewer`) declare `image` input. `validateSettings()` validates every role model, variant, limit (`maxFixCycles` `0..5`, `maxRunningTasks` `1..4`, `workerTimeoutMs` `60000..3600000`), width (`1..4` integers in `320..3840`), `reviewMode` (`pragmatic` or `strict`), and boolean toggle before `relay.configure` approval.
 4. Optional reviewer vision probes (`probeImage`) cache results in plugin storage under `relay/image-probes/<encodedModel>` (`probeKey()`).
 
-### 2. Two-Phase Planner Flow & Session Model Switching (`registerPlanner`)
+### 2. Two-Phase Planner Flow, Chat Parity & Session Model Switching (`registerPlanner`)
 
-`src/planner.ts` registers `/relay`, `/relay-configure`, and the six planner tools (`relay_plan_add`, `relay_plan_submit`, `relay_plan_cancel`, `relay_status`, `relay_explore`, `relay_config_set`):
+`src/planner.ts` registers all 23 Relay slash commands in both `ctx.command.transform` and `ctx.session.hook('prompt')` (enabling plain-text Mobile chat and multi-line `/relay` prompts), plus the six planner tools (`relay_plan_add`, `relay_plan_submit`, `relay_plan_cancel`, `relay_status`, `relay_explore`, `relay_config_set`):
 
 - When `/relay <task>` runs, Relay first checks effective configuration for `models.builder` and `models.reviewer` and fails fast with a `/relay-configure` message if either is missing (before creating a draft record, switching models, or prompting). When configured, it creates a `draft` record bound to `input.sessionID`, records the session's starting token totals (`tokensAtStart`), switches the session model to `roles.planner` if configured (otherwise keeping the current session model), and restores `previousModel` (recording `tokensAtEnd`) when the plan is submitted, cancelled, or closed.
-- When `brainstormFirst !== false`, the prompt enforces **Phase 1: Brainstorm first** (prohibiting `relay_plan_add` and `relay_plan_submit` until read-only exploration and `question` alignment complete; open-ended tasks present 2-3 approaches with tradeoffs/risks/non-goals, while pasted concrete plans or explicit skip requests flag only concrete risks/gaps and ask one `Draft as-is` vs `Adjust plan` confirmation) followed by **Phase 2: Draft and submit plan**. When `brainstormFirst === false`, the planner clarifies only when requirements are ambiguous, conflicting, or high-risk.
-- `relay_explore` launches a read-only child session using `roles.explorer` with `edit`, `write`, `shell`, `subagent`, `question`, `relay.*`, and all planner/worker tools denied.
+- When `brainstormFirst !== false`, the prompt enforces **Phase 1: Brainstorm first** (prohibiting `relay_plan_add` and `relay_plan_submit` until read-only exploration and `question` alignment complete; open-ended tasks present 2-3 approaches with tradeoffs/risks/non-goals, while pasted concrete plans or explicit skip requests flag only concrete risks/gaps and ask one `Draft as-is` vs `Adjust plan` confirmation) followed by **Phase 2: Draft and submit plan** (targeting focused 1-concern / 1-2 file tasks of ~5-10 minutes, explicit non-goals on parser/checker tasks, and cap-safe Playwright specs). When `brainstormFirst === false`, the planner clarifies only when requirements are ambiguous, conflicting, or high-risk.
+- `relay_explore` launches a read-only child session using `roles.explorer` with `edit`, `write`, `patch`, `apply_patch`, `multiedit`, `shell`, `subagent`, `question`, `relay.*`, and all planner/worker tools denied.
 
 ### 3. Revision-Bound Storage, Concurrency & Permission Gates (`createStore`, `evaluateApproval`, `lockdown`)
 
@@ -196,23 +207,23 @@ Confirmed settings are validated by `validateSettings()` and persisted to plugin
 
 `src/orchestrator.ts` schedules up to `maxRunningTasks` concurrent tasks and alternates `builder` and `reviewer` child sessions:
 
-- **Builder isolation**: Denies `subagent`, `question`, `relay.*`, all planner tools, and `*opencode*` shell commands. When a task defines `allowedPaths`, `validateAllowedPaths()` (`src/scope.ts`) normalizes up to 20 repo-relative paths or globs (rejecting absolute paths, drive prefixes, UNC paths, `..` traversal, and control characters). During the builder run, `ctx.permission.hook('evaluate')` calls `checkScopeViolation()` to structurally deny `edit`, `write`, `patch`, `apply_patch`, and `multiedit` calls outside `allowedPaths`.
-- **Reviewer isolation**: Denies `edit`, `write`, `shell`, `subagent`, `question`, `relay.*`, and all planner tools. Reviews receive verified plugin-run evidence, self-reported builder notes labeled as unverified data, and every collected screenshot attachment. Missing any exact attachment filename in `inspected` escalates the task.
-- **Fix loop**: A reviewer `changes` verdict increments `task.fixCycles` and re-queues the builder while `fixCycles <= maxFixCycles`; exceeding `maxFixCycles` or a builder `blocked` outcome marks the task `blocked` and interrupts the record.
+- **Builder isolation & inactivity watchdog**: Denies `subagent`, `question`, `relay.*`, all planner tools, and `*opencode*` shell commands. When a task defines `allowedPaths`, `validateAllowedPaths()` (`src/scope.ts`) normalizes up to 20 repo-relative paths or globs (rejecting absolute paths, drive prefixes, UNC paths, `..` traversal, and control characters). During the builder run, `ctx.permission.hook('evaluate')` calls `checkScopeViolation()` to structurally deny `edit`, `write`, `patch`, `apply_patch`, and `multiedit` calls outside `allowedPaths`. Before and after each build, Relay captures a workspace snapshot (`git status --porcelain` in git repos or parallel fs fingerprint ignoring `.git`, `node_modules`, `.backups`, `.screenshots`, `.relay`) and stores the changed-file manifest under `relay/manifests/<projectID>/<recordID>/<buildRunID>`. Tool and model activity hooks reset the `limits.workerTimeoutMs` inactivity watchdog (default 30m) so long active builds complete while stalled workers escalate cleanly.
+- **Reviewer isolation, ratchet & pragmatic consistency**: Denies `edit`, `write`, `patch`, `apply_patch`, `multiedit`, `shell`, `subagent`, `question`, `relay.*`, and all planner tools. Reviews receive verified plugin-run evidence, the changed-file manifest (with any out-of-scope edits called out), self-reported builder notes labeled as unverified data, and every collected screenshot attachment. On fix cycle 1+, a re-review ratchet forbids brand-new speculative edge-case findings not caused by the fix; in `pragmatic` mode (default), minor-only `changes` verdicts auto-approve while retaining minor notes. If a worker exits without calling `relay_report` or omits required attachment filenames from `inspected`, Relay sends a one-shot in-session recovery nudge before escalating.
+- **Fix loop, deadlock guards & parent-chat alerts**: A reviewer `changes` verdict (with major findings in `pragmatic` mode, or any findings in `strict` mode) increments `task.fixCycles` and re-queues the builder while `fixCycles <= maxFixCycles`. Exceeding `maxFixCycles`, a builder `blocked` outcome, model pre-flight errors, timeouts, or deadlocked running states interrupt the record and steer the parent session (`ctx.session.synthetic`) with sanitized root-cause details and tailored recovery `Options:` commands. Mid-flight `addCheck`, `removeCheck`, and `updateTaskScope` (`/relay-set-task-scope`) edits are supported on `interrupted` records while preserving completed tasks and sign-off validity.
 
 ### 5. Verification Checks, Check Scopes & Screenshot Caps (`preflight`, `runCheck`)
 
 `src/verify.ts` executes verification checks in the record directory with plugin privileges after each task build:
 
-- **Check scopes**: `scope: "task"` (default) runs after every task build; `scope: "final"` defers on intermediate tasks and runs once on the final task review. Sign-off verifies that the approving final review started on or after every task's latest build so a subsequent rebuild cannot bypass final-gate checks.
+- **Check scopes & preflight**: `scope: "task"` (default) runs after every task build (and supports opt-in `preflight: true` on read-only invariant checks to run before build 1 and interrupt early on dirty preconditions); `scope: "final"` defers on intermediate tasks and runs once on the final task review. Sign-off verifies that the approving final review started on or after every task's latest build so a subsequent rebuild cannot bypass final-gate checks.
 - **Check policies**: `automated-required` must pass automatically; `manual-allowed` interrupts the record when `unverified` so a user can authorize a manual note via `relay.verify`; `not-applicable` requires a non-empty `reason` and is skipped.
-- **Playwright screenshot caps**: `preflight()` verifies `child_process` and `playwright` / `@playwright/test` availability. `runCheck()` spawns the check with a default 300s timeout (`timeoutMs` max `1800000` ms), captures the last 4,000 characters of output, collects fresh PNGs written under `screenshotDir` (default `.screenshots`), hashes them with SHA-256, and enforces `MAX_SCREENSHOT_COUNT = 8` / `MAX_SCREENSHOT_BYTES = 12 MiB` per check and `MAX_REVIEW_SCREENSHOTS = 12` / `MAX_REVIEW_SCREENSHOT_BYTES = 16 MiB` per review.
+- **Playwright detection & screenshot caps**: `preflight()` verifies `child_process` and resolves `playwright` / `@playwright/test` across local `node_modules`, Windows junctions/symlinks, parent `node_modules`, `NODE_PATH`, external verification scripts referenced in `check.command` (or npm scripts), and shared tool paths loaded via `createRequire(...)`. `runCheck()` spawns the check with a default 300s timeout (`timeoutMs` max `1800000` ms), captures the head and tail (up to 4,000 characters via `clipOutput`) of output, collects fresh PNGs written under `screenshotDir` (default `.screenshots`), hashes them with SHA-256, and enforces `MAX_SCREENSHOT_COUNT = 40` / `MAX_SCREENSHOT_BYTES = 50 MiB` per check and `MAX_REVIEW_SCREENSHOTS = 40` / `MAX_REVIEW_SCREENSHOT_BYTES = 50 MiB` per review.
 
 ### 6. Interactive OpenTUI & OpenCode Desktop Panel Architecture (`src/tui.ts`, `src/gui.tsx`, `src/rpc.ts`)
 
 - **Typed RPC Bridge (`src/rpc.ts`)**: `RelayRpc` (`id: 'opencode-relay-orchestration'`) exposes `listRecords`, `getSnapshot`, `createRecord`, `mutate`, `requestApproval`, `withdrawApproval`, `listRuns`, `listEvidence`, `recordManual`, `signOff`, `validateConfig`, `probeImage`, and `exportReport`, plus the `changed` live-update event stream.
-- **OpenTUI Panel (`src/tui.ts`)**: Renders structured OpenTUI `box`/`scrollbox` cards using live `ctx.theme` tokens for the active record hero, task list, verification evidence, pending approvals, and bottom role validation rows, with `Esc` focus handling and 20 slash/palette commands.
-- **OpenCode Desktop Side Panel (`src/gui.tsx`, `src/gui.css`)**: Bundled to `dist/gui-experimental.cjs` via Vite (`npm run build`). Registers the `Relay` side panel (`relay-status`) and `/relay-status` command, supports draft task/check forms, revision-bound approvals, manual verification notes, role validation/probing, expandable Audit summaries, and `Export Markdown` / `Copy Markdown` actions.
+- **OpenTUI Panel (`src/tui.ts`)**: Renders structured OpenTUI `box`/`scrollbox` cards using live `ctx.theme` tokens for the active record hero, task list, verification evidence, pending approvals, and bottom role validation rows, with `Esc` focus handling and 22 slash/palette commands (including `relay-retry` and `relay-set-task-scope`).
+- **OpenCode Desktop Side Panel (`src/gui.tsx`, `src/gui.css`)**: Bundled to `dist/gui-experimental.cjs` via Vite (`npm run build`). Registers the `Relay` side panel (`relay-status`) and `/relay-status` command, supports draft and mid-flight task/scope/check forms, **Retry hint (optional)** + **Retry blocked** / **Retry task** controls, revision-bound approvals, manual verification notes, role validation/probing, expandable Audit summaries, and `Export Markdown` / `Copy Markdown` actions.
 - **Redacted Markdown Export (`src/report.ts`)**: `auditMarkdown()` escapes Markdown/HTML metacharacters, redacts local absolute, home (`~/`), UNC, and `file://` paths as `[path]` while preserving `http(s)://` URLs and closing HTML tags, and shortens repeated task titles in Evidence and Reviews.
 
 ### 7. Agent Tools Registered by the Server Plugin
@@ -220,11 +231,11 @@ Confirmed settings are validated by `validateSettings()` and persisted to plugin
 | Tool Name | Required Inputs | Optional Inputs | Behavior |
 | :--- | :--- | :--- | :--- |
 | `relay_explore` | `question` | *(none)* | Runs a read-only exploration child session with `roles.explorer` (when enabled) and returns its findings without altering the draft |
-| `relay_plan_add` | *(at least one of `tasks` or `checks`)* | `tasks` (strings or `{ title, allowedPaths }`), `checks` (`name`, `command`, `adapter`, `policy`, `scope`, `reason`, `screenshotDir`) | Adds validated tasks (max 200) and verification checks (max 20) to the active session's `draft` record |
+| `relay_plan_add` | *(at least one of `tasks` or `checks`)* | `tasks` (strings or `{ title, allowedPaths }`), `checks` (`name`, `command`, `adapter`, `policy`, `scope`, `preflight`, `reason`, `screenshotDir`) | Adds validated tasks (max 200) and verification checks (max 20) to the active session's `draft` record |
 | `relay_plan_submit` | *(none)* | *(none)* | Submits the active `draft` plan for revision-bound `relay.approve` human approval and restores the session's previous model |
 | `relay_plan_cancel` | `reason` (max 500 chars) | *(none)* | Cancels the active `draft` plan when exploration shows no work is needed or the user declines to proceed |
 | `relay_status` | *(none)* | *(none)* | Returns effective Relay config summary, configured role models, record phase/tasks/checks/evidence, and approval state |
-| `relay_config_set` | *(none)* | `roles`, `limits`, `widths`, `autoStart`, `explorer`, `brainstormFirst` | Validates settings against enabled OpenCode models (`validateSettings`) and requests `relay.configure` permission before saving to `relay/config` |
+| `relay_config_set` | *(none)* | `roles`, `limits`, `widths`, `autoStart`, `explorer`, `brainstormFirst`, `reviewMode` | Validates settings against enabled OpenCode models (`validateSettings`) and requests `relay.configure` permission before saving to `relay/config` |
 | `relay_report` | Builder: `outcome`, `summary`, `checks`; Reviewer: `verdict`, `summary`, `findings` | Reviewer: `inspected` (exact attached screenshot filenames) | Worker-only reporting tool called once by active builder or reviewer child sessions; never approves plans or signs off records |
 
 ### 8. Token Usage Breakdown
@@ -245,10 +256,11 @@ Relay keeps orchestration state in OpenCode's plugin storage and writes only exp
 
 ```text
 <opencode plugin storage>/
-├── relay/config                                  # Saved roles, limits, widths, autoStart, explorer, brainstormFirst
+├── relay/config                                  # Saved roles, limits, widths, autoStart, explorer, brainstormFirst, reviewMode
 ├── relay/records/<projectID>/<recordID>          # Schema v3 record (phase, revision, planRevision, tasks, checks, approvals)
 ├── relay/runs/<projectID>/<recordID>/<runID>     # Builder/reviewer run records, reports, durations, token counts
-├── relay/evidence/<projectID>/<recordID>/<id>    # Adapter/manual check results, truncated output, screenshot SHA-256 hashes
+├── relay/manifests/<projectID>/<recordID>/<id>   # Plugin-verified changed-file manifests captured per build run
+├── relay/evidence/<projectID>/<recordID>/<id>    # Adapter/manual check results, head+tail output, screenshot SHA-256 hashes
 ├── relay/lockdown/<sessionID>                    # Tracks plugin-owned *opencode* shell deny rules while active
 └── relay/image-probes/<encodedModel>             # Cached optional reviewer vision probe results
 
@@ -273,12 +285,14 @@ Configure defaults under `"options"` in `~/.config/opencode/opencode.jsonc`, or 
 	},
 	"limits": {
 		"maxRunningTasks": 1,
-		"maxFixCycles": 2
+		"maxFixCycles": 2,
+		"workerTimeoutMs": 1800000
 	},
 	"widths": [1280, 390],
 	"autoStart": true,
 	"explorer": true,
 	"brainstormFirst": true,
+	"reviewMode": "pragmatic",
 	"enableProbe": false
 }
 ```
@@ -288,10 +302,12 @@ Configure defaults under `"options"` in `~/.config/opencode/opencode.jsonc`, or 
 | `roles.<role>` | *(none)* | *(unset)* | `{ providerID, id, variant? }` assignment. No default models are shipped: `builder` and `reviewer` (must support `image` input) are required before `/relay` starts; `planner` is optional (uses the current session model if unset) and `explorer` is optional (omits `relay_explore` if unset) |
 | `limits.maxRunningTasks` | *(none)* | `1` | Maximum concurrent tasks (`1` to `4` via `/relay-configure`) |
 | `limits.maxFixCycles` | *(none)* | `2` | Maximum builder fix retries per task after reviewer `changes` verdicts (`0` to `5` via `/relay-configure`) |
+| `limits.workerTimeoutMs` | *(none)* | `1800000` | Worker inactivity watchdog timeout in milliseconds (`60000` to `3600000` / 1 to 60 minutes; default 30m). Resets on tool and model activity |
 | `widths` | *(none)* | `[1280, 390]` | `1` to `4` integer viewport widths (`320` to `3840`) required for Playwright UI checks and reviewer visual checks |
 | `autoStart` | *(none)* | `true` | Automatically start task execution immediately after `relay.approve` plan approval (`false` requires `/relay-start` or GUI Start) |
 | `explorer` | *(none)* | `true` | Enable the read-only `relay_explore` child session tool (`false` disables `relay_explore` and omits `models.explorer`) |
 | `brainstormFirst` | *(none)* | `true` | Require Phase 1 alignment before drafting tasks in `/relay` (2-3 approaches for open-ended tasks; single `Draft as-is` vs `Adjust plan` confirmation when a concrete plan is supplied or skip is requested; `false` clarifies only when ambiguous) |
+| `reviewMode` | *(none)* | `"pragmatic"` | Review strictness: `"pragmatic"` auto-approves minor-only `changes` verdicts while preserving minor notes; `"strict"` requires fixes for any reviewer `changes` verdict |
 | `enableProbe` | *(none)* | `false` | Enable the explicit `/relay-probe-image` command and Desktop **Probe image** button for testing reviewer vision input |
 
 ## Development Checks

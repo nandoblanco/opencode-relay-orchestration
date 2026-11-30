@@ -121,7 +121,7 @@ test('TUI app slot registers global palette/slash commands once and disposes slo
   layers[1].commands.find((command: any) => command.id === 'relay-close').run()
   assert.equal(layers[0].enabled(), false); assert.equal(layers[0].commands[0].run(), false)
   assert.equal(disposed.pop(), 'panel-close')
-   const names = ['relay-validate-config', 'relay-probe-image', 'relay-status', 'relay-audit', 'relay-export', 'relay-add-check', 'relay-remove-check', 'relay-manual-verify', 'relay-close', 'relay-withdraw', 'relay-new', 'relay-add-task', 'relay-approve', 'relay-signoff', 'relay-start', 'relay-interrupt', 'relay-resume', 'relay-complete', 'relay-cancel', 'relay-assign-task']
+   const names = ['relay-validate-config', 'relay-probe-image', 'relay-status', 'relay-audit', 'relay-export', 'relay-add-check', 'relay-remove-check', 'relay-manual-verify', 'relay-close', 'relay-withdraw', 'relay-new', 'relay-add-task', 'relay-approve', 'relay-signoff', 'relay-start', 'relay-interrupt', 'relay-resume', 'relay-complete', 'relay-cancel', 'relay-retry', 'relay-set-task-scope', 'relay-assign-task']
   assert.deepEqual(layers[1].commands.map((command: any) => command.id), names)
   for (const command of layers[1].commands) {
     assert.equal(command.palette, true); assert.equal(command.slash.name, command.id)
@@ -295,4 +295,29 @@ test('TUI background startup does not pop config error toasts when validateConfi
     assert.equal(toasts.length, 1)
     assert.match(toasts.at(-1).message, /Could not validate role configuration/)
   } finally { await dispose!() }
+})
+test('TUI relay-retry cancels when hint prompt is dismissed and relay-set-task-scope accepts interrupted running tasks', async () => {
+  const base = await createStore(memoryStorage(), { directory: '/project', projectID: 'project' }).create('Plan', 'session')
+  const record = { ...base, phase: 'interrupted' as const, approvals: [{ kind: 'plan' as const, revision: base.revision, planRevision: base.planRevision, approvedAt: base.updatedAt, source: 'permission-assert' as const }], tasks: [{ id: 't1', title: 'Blocked task', status: 'blocked' as const, fixCycles: 2, updatedAt: base.updatedAt }, { id: 't2', title: 'Interrupted task', status: 'running' as const, fixCycles: 0, updatedAt: base.updatedAt }] }
+  const slots: any[] = []; const layers: any[] = []; const mutations: any[] = []; const prompts: Array<string | undefined> = []
+  const api = { validateConfig: async () => ({ roles: [], errors: [], limits: { maxRunningTasks: 1, maxFixCycles: 2, workerTimeoutMs: 1800000 }, reviewMode: 'pragmatic', enableProbe: false }), listRecords: async () => [record], getSnapshot: async () => record, listRuns: async () => [], listEvidence: async () => [], mutate: async (input: any) => { mutations.push(input.op); return record }, events: { on: () => () => {} } }
+  const ctx = { location: { directory: '/project' }, client: { rpc: () => api }, data: { on: () => () => {} }, keymap: { layer: (factory: any) => { layers.push(factory()) } }, ui: { slot: (claim: any) => { slots.push(claim); return () => {} }, router: { current: () => ({ type: 'session', sessionID: 'session' }) }, panel: { open: () => true, current: () => undefined }, dialog: { prompt: async () => prompts.shift() }, toast: { show: () => {} } } } as unknown as Plugin.Context
+  const dispose = await plugin.setup(ctx)
+  try {
+    slots.find(slot => slot.append === 'app').render()
+    const runCmd = (id: string) => layers.flatMap(layer => layer.commands).find((c: any) => c.id === id).run()
+    await runCmd('relay-status')
+    // Dismissing the optional hint prompt (undefined) must abort relay-retry without mutating (only 1 blocked task -> skips task picker)
+    prompts.push(undefined)
+    await runCmd('relay-retry')
+    assert.equal(mutations.length, 0)
+    // Providing a blank hint ('') proceeds with retry
+    prompts.push('')
+    await runCmd('relay-retry')
+    assert.deepEqual(mutations[0], { type: 'retryTasks' })
+    // relay-set-task-scope works on task 2 (status 'running') while record is interrupted
+    prompts.push('2', 'src/app.ts, src/utils.ts')
+    await runCmd('relay-set-task-scope')
+    assert.deepEqual(mutations[1], { type: 'updateTaskScope', taskID: 't2', allowedPaths: ['src/app.ts', 'src/utils.ts'] })
+  } finally { await dispose?.() }
 })

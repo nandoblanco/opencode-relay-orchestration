@@ -1,8 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Plugin } from '@opencode/plugin'
 import { setup, promptTitle } from '../src/server.ts'
-import { registerPlanner, plannerTools } from '../src/planner.ts'
+import { registerPlanner, plannerTools, parsePlainRelayCommand, relayCommands } from '../src/planner.ts'
 import { createStore, StoreError } from '../src/store.ts'
 import { memoryStorage } from './helpers.ts'
 import { plannerTokensMessage } from '../src/view.ts'
@@ -15,7 +18,7 @@ for (const explorer of [true, false]) test(`planner prompt effective exploration
   const text = h.prompts[0].text
   assert.equal(text.includes('Call relay_explore for codebase questions before adding tasks'), explorer)
   assert.equal(text.includes('Read files directly only when the path is already known'), explorer)
-  assert.match(text, /each Playwright check.*768, 1440/)
+  assert.match(text, /default saved Playwright screenshots strictly to the configured effective widths \(768, 1440\)/)
   assert.match(text, /scope "task" \(run after every task\); set scope: "final"/)
   assert.match(text, /^Brainstorm and plan the following task using Relay record/)
   assert.match(text, /PHASE 1: BRAINSTORM FIRST \(REQUIRED BEFORE ANY PLAN TOOLS\)/)
@@ -124,28 +127,28 @@ for (const stage of ['prompt', 'wait', 'context', 'get']) test(`explorer ${stage
   await assert.rejects(tool.execute({ question: 'Read only' }, { sessionID: 'parent', signal: new AbortController().signal }), /Explorer could not complete\. Inspect its child session before retrying\./)
   assert.deepEqual(interrupted, ['explorer-failure'])
 })
-async function harness(staleStart = false, plannerModel = false, restoreFailure = false, roles?: Record<string, unknown>) {
+async function harness(staleStart = false, plannerModel = false, restoreFailure = false, roles?: Record<string, unknown>, directory = '/project') {
   const storage = memoryStorage(); const tools = new Map<string, any>(); const prompts: any[] = []; const created: any[] = []
   const switches: string[] = []
   const permissions: any[] = []; const commands = new Map<string, any>(); const events: any[] = []
-  let command: any; let handlers: any; let allow!: () => void; let reject!: (error: object) => void
+  let command: any; let handlers: any; let allow!: () => void; let reject!: (error: object) => void; let promptHook: any
   let approvedReads = 0
   const ctx = { storage: { ...storage, get: async (key: string) => {
     const value = await storage.get(key) as any
     if (staleStart && value?.phase === 'approved' && ++approvedReads === 2) { value.revision++; await storage.set(key, value) }
     return value
-  } }, options: { enableProbe: true, roles: roles ?? { builder: { providerID: 'test', id: 'build' }, reviewer: { providerID: 'test', id: 'review' }, ...(plannerModel ? { planner: { providerID: 'test', id: 'planner' } } : {}) } }, location: { directory: '/project', project: { id: 'project' } },
+  } }, options: { enableProbe: true, roles: roles ?? { builder: { providerID: 'test', id: 'build' }, reviewer: { providerID: 'test', id: 'review' }, ...(plannerModel ? { planner: { providerID: 'test', id: 'planner' } } : {}) } }, location: { directory, project: { id: 'project' } },
     command: { transform: async (edit: any) => { edit({ add: (value: any) => { commands.set(value.name, value); if (value.name === 'relay') command = value } }); return { dispose: async () => {} } } },
     tool: { transform: async (edit: any) => { edit({ add: (value: any) => tools.set(value.name, value) }); return { dispose: async () => {} } } },
     permission: { hook: async () => ({ dispose: async () => {} }), list: async () => [], reply: async () => {}, assert: async () => new Promise<void>((resolve, fail) => { allow = resolve; reject = fail }) },
     rpc: { register: async (_: unknown, value: any) => { handlers = value; return { dispose: async () => {}, events: { emit: async (_: string, event: any) => { events.push(event) } } } } },
     model: { list: async () => ({ data: [{ id: 'build', name: 'Build', providerID: 'test', status: 'active', capabilities: { tools: true, input: ['text', 'image'] }, limit: { context: 1000 }, variants: [] }] }) },
-    session: { update: async (input: any) => { if (input.permissions) permissions.splice(0, permissions.length, ...input.permissions) }, get: async () => ({ projectID: 'project', location: { directory: '/project' }, permissions: structuredClone(permissions), model: { providerID: 'test', id: 'original' }, tokens: { input: prompts.length * 10, output: prompts.length * 2, reasoning: 0, cache: { read: prompts.length * 3, write: 0 } } }), switchModel: async ({ model }: any) => { switches.push(model.id); if (restoreFailure && model.id === 'original') throw Error('restore failed') }, prompt: async (input: any) => { prompts.push(input) }, create: async (input: any) => { const id = `child-${created.length}`; created.push({ ...input, id }); return { id } }, wait: async () => new Promise(() => {}), interrupt: async () => {} },
+    session: { hook: async (name: string, fn: any) => { if (name === 'prompt') promptHook = fn; return { dispose: async () => { if (name === 'prompt') promptHook = undefined } } }, update: async (input: any) => { if (input.permissions) permissions.splice(0, permissions.length, ...input.permissions) }, get: async () => ({ projectID: 'project', location: { directory }, permissions: structuredClone(permissions), model: { providerID: 'test', id: 'original' }, tokens: { input: prompts.length * 10, output: prompts.length * 2, reasoning: 0, cache: { read: prompts.length * 3, write: 0 } } }), switchModel: async ({ model }: any) => { switches.push(model.id); if (restoreFailure && model.id === 'original') throw Error('restore failed') }, prompt: async (input: any) => { prompts.push(input) }, create: async (input: any) => { const id = `child-${created.length}`; created.push({ ...input, id }); return { id } }, wait: async () => new Promise(() => {}), interrupt: async () => {} },
   } as unknown as Plugin.Context
   const dispose = await setup(ctx)
   const context = { error: (type: string, message: string) => ({ type, message }) }
-  const store = createStore(storage, { directory: '/project', projectID: 'project' })
-  return { ctx, storage, commands, permissions, events, dispose, store, tools, prompts, created, switches, command: () => command, call: (name: string, input: object) => handlers[name](input, context), invoke: (name: string, input = {}, sessionID = 'parent') => tools.get(name).execute(input, { sessionID }), allow: () => allow(), reject: () => reject({ _tag: 'Permission.DeclinedError' }) }
+  const store = createStore(storage, { directory, projectID: 'project' })
+  return { ctx, storage, commands, permissions, events, dispose, store, tools, prompts, created, switches, command: () => command, sendPrompt: async (text: string, sessionID = 'parent') => { const input = { sessionID, prompt: { text } }; await promptHook(input); return input.prompt.text }, call: (name: string, input: object) => handlers[name](input, context), invoke: (name: string, input = {}, sessionID = 'parent') => tools.get(name).execute(input, { sessionID }), allow: () => allow(), reject: () => reject({ _tag: 'Permission.DeclinedError' }) }
 }
 test('configure command facts and permission denial preserve storage; allow round-trips global JSON', async t => {
   const h = await harness()
@@ -157,9 +160,10 @@ test('configure command facts and permission denial preserve storage; allow roun
   const updates: any[] = []
   t.mock.method(h.ctx.session, 'update', async (input: any) => { updates.push(input) })
   await h.commands.get('relay-configure').execute({ sessionID: 'parent', prompt: { text: '' } })
-  assert.match(h.prompts[0].text, /question tool once with all 10 questions batched together in its questions array \(4 jobs \+ 6 settings\)/)
+  assert.match(h.prompts[0].text, /question tool once with all 12 questions batched together in its questions array \(4 jobs \+ 8 settings\)/)
   assert.match(h.prompts[0].text, /planner, builder, reviewer \(image yes only\), explorer/)
-  assert.match(h.prompts[0].text, /brainstorm before drafting on\/off/)
+  assert.match(h.prompts[0].text, /screenshot widths \(offer "1280, 390 \(Recommended\)", "1440, 1280, 390", "1440, 390", allowing the automatic write-in for 1-4 integers 320-3840; default \[1280, 390\]\)/)
+  assert.match(h.prompts[0].text, /brainstorm before drafting on\/off, review mode \(pragmatic\/strict, default pragmatic\), worker inactivity timeout in minutes/)
   assert.match(h.prompts[0].text, /top 3 candidates.*\(Recommended\).*automatic write-in/)
   assert.equal(h.prompts[0].text.split('test/build |').length - 1, 1)
   assert.equal(h.prompts[0].text.split('test/text-model |').length - 1, 1)
@@ -172,12 +176,12 @@ test('configure command facts and permission denial preserve storage; allow roun
   assert.equal(await h.storage.get('relay/config'), undefined)
   assert.deepEqual(updates[0].permissions, [{ action: 'shell', resource: '*opencode*', effect: 'deny' }])
   assert.deepEqual(updates[1].permissions, [])
-  const accepted = h.invoke('relay_config_set', { widths: [390], explorer: false, autoStart: false, brainstormFirst: false })
+  const accepted = h.invoke('relay_config_set', { widths: [390], explorer: false, autoStart: false, brainstormFirst: false, reviewMode: 'strict' })
   await tick(); h.allow(); await accepted
   const saved = await h.storage.get('relay/config') as any
-  assert.equal(saved.version, 1); assert.deepEqual(saved.widths, [390]); assert.equal(saved.autoStart, false); assert.equal(saved.brainstormFirst, false)
+  assert.equal(saved.version, 1); assert.deepEqual(saved.widths, [390]); assert.equal(saved.autoStart, false); assert.equal(saved.brainstormFirst, false); assert.equal(saved.reviewMode, 'strict')
   const report = await h.call('validateConfig', {})
-  assert.match(report.source, /^saved /); assert.match(report.summary, /auto-start off/); assert.match(report.summary, /brainstorm off/); assert.equal(report.brainstormFirst, false)
+  assert.match(report.source, /^saved /); assert.match(report.summary, /auto-start off/); assert.match(report.summary, /brainstorm off/); assert.match(report.summary, /review strict/); assert.equal(report.brainstormFirst, false); assert.equal(report.reviewMode, 'strict')
 })
 test('configure prompt explicitly reports empty and text-only reviewer availability', async t => {
   const h = await harness()
@@ -556,4 +560,237 @@ test('/relay fails fast before creating a draft when builder or reviewer models 
   assert.equal((await ready.store.list()).length, 1)
   assert.equal(ready.prompts.length, 1)
   assert.deepEqual(ready.switches, [])
+})
+test('parsePlainRelayCommand matches multi-line Relay slash commands and ignores ordinary prompts', () => {
+  assert.deepEqual(parsePlainRelayCommand('/relay Build app\n\nLine 2'), { name: 'relay', args: 'Build app\n\nLine 2' })
+  assert.deepEqual(parsePlainRelayCommand('  /relay\nSpec body'), { name: 'relay', args: 'Spec body' })
+  assert.deepEqual(parsePlainRelayCommand('/relay'), { name: 'relay', args: '' })
+  assert.deepEqual(parsePlainRelayCommand('/relay-configure'), { name: 'relay-configure', args: '' })
+  assert.deepEqual(parsePlainRelayCommand('/relay-status'), { name: 'relay-status', args: '' })
+  assert.deepEqual(parsePlainRelayCommand('/relay-start'), { name: 'relay-start', args: '' })
+  assert.deepEqual(parsePlainRelayCommand('/relay-withdraw'), { name: 'relay-withdraw', args: '' })
+  assert.deepEqual(parsePlainRelayCommand('/relay-cancel No longer needed'), { name: 'relay-cancel', args: 'No longer needed' })
+  assert.deepEqual(parsePlainRelayCommand('/relay-signoff'), { name: 'relay-signoff', args: '' })
+  assert.equal(parsePlainRelayCommand('Please run /relay Build app'), undefined)
+  assert.equal(parsePlainRelayCommand('/relays are cool'), undefined)
+  assert.equal(parsePlainRelayCommand('/relay-unknown'), undefined)
+})
+test('plain-text prompt hook handles mobile /relay, /relay-configure, /relay-status, /relay-withdraw, /relay-start and /relay-cancel', async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness(false, true)
+  await h.storage.set('relay/config', { version: 1, autoStart: false, updatedAt: 'now' })
+  assert.equal(await h.sendPrompt('Regular chat message'), 'Regular chat message')
+  assert.match(await h.sendPrompt('/relay-configure'), /Configure Relay for this user\./)
+  assert.match(await h.sendPrompt('/relay-status'), /No active Relay record belongs to this session\./)
+  const rewritten = await h.sendPrompt('/relay Spec is locked\n\nBuild portal\nWith rooms')
+  assert.match(rewritten, /^Brainstorm and plan the following task using Relay record/)
+  assert.match(rewritten, /Spec is locked\n\nBuild portal\nWith rooms/)
+  assert.deepEqual(h.switches, ['planner'])
+  assert.equal((await h.store.list()).length, 1)
+  assert.match(await h.sendPrompt('/relay-status'), /Spec is locked Build portal With rooms/)
+  await h.invoke('relay_plan_add', { tasks: ['Build UI'] })
+  await h.invoke('relay_plan_submit'); await tick()
+  assert.match(await h.sendPrompt('/relay-withdraw'), /Relay command \/relay-withdraw succeeded\./)
+  h.reject(); await tick()
+  await assert.rejects(h.sendPrompt('/relay-withdraw'), /No pending Relay approval to withdraw\./)
+  await h.invoke('relay_plan_submit'); await tick()
+  h.allow(); await tick()
+  assert.equal((await h.store.list())[0].phase, 'approved')
+  assert.match(await h.sendPrompt('/relay-start'), /Relay command \/relay-start succeeded\./)
+  assert.equal((await h.store.list())[0].phase, 'running')
+  assert.match(await h.sendPrompt('/relay-cancel Stopping from mobile'), /Relay command \/relay-cancel succeeded\./)
+  assert.equal((await h.store.list())[0].phase, 'cancelled')
+  await h.sendPrompt('/relay Second draft')
+  assert.match(await h.sendPrompt('/relay-cancel Draft no longer needed'), /Cancelled: Draft no longer needed/)
+  assert.equal((await h.store.list()).find(item => item.title === 'Second draft')?.cancelReason, 'Draft no longer needed')
+})
+test('plain-text /relay-signoff fails fast before eligibility and opens non-blocking sign-off prompt when eligible', async () => {
+  const h = await harness()
+  await h.sendPrompt('/relay Ship portal')
+  await h.invoke('relay_plan_add', { tasks: ['Build UI'] })
+  const draft = (await h.store.list())[0]
+  await assert.rejects(h.sendPrompt('/relay-signoff'), /not available for the selected record/i)
+  await h.store.write(draft.id, draft.revision, record => {
+    record.phase = 'running'
+    record.tasks[0].status = 'completed'
+  })
+  await h.store.createRun({ recordID: draft.id, taskID: draft.tasks[0].id, role: 'reviewer', stage: 'review', attempt: 1, sessionID: 'rev-1', model: { providerID: 'test', id: 'review' }, status: 'reported', startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-01T00:01:00.000Z', report: { summary: 'Looks good', verdict: 'approve', findings: [] } })
+  const reply = await h.sendPrompt('/relay-signoff')
+  assert.match(reply, /Relay sign-off permission prompt opened/)
+  assert.equal((await h.store.get(draft.id)).phase, 'running')
+  h.allow(); await tick()
+  assert.equal((await h.store.get(draft.id)).phase, 'completed')
+})
+test('all 23 GUI/TUI Relay commands are registered in command picker and parsed in plain-text hook', async () => {
+  const h = await harness()
+  assert.equal(relayCommands.length, 23)
+  for (const def of relayCommands) {
+    assert.ok(h.commands.has(def.name), `missing registered command /${def.name}`)
+    assert.deepEqual(parsePlainRelayCommand(`/${def.name}`), { name: def.name, args: '' })
+  }
+})
+test('full GUI-to-chat parity commands work via slash command picker and plain chat', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'relay-chat-parity-'))
+  try {
+    const h = await harness(false, false, false, undefined, dir)
+    await h.commands.get('relay-new').execute({ sessionID: 'parent', prompt: { text: 'Chat parity build' } })
+    assert.match(h.prompts.at(-1).text, /Relay command \/relay-new succeeded\./)
+    assert.equal((await h.store.list()).length, 1)
+    assert.equal(h.switches.length, 0)
+
+    assert.match(await h.sendPrompt('/relay-add-task Build page | src/index.html, src/app.js'), /Relay command \/relay-add-task succeeded\./)
+    assert.deepEqual((await h.store.list())[0].tasks[0].allowedPaths, ['src/index.html', 'src/app.js'])
+
+    assert.match(await h.sendPrompt('/relay-add-check Visual check | node verify.mjs | playwright | manual-allowed | final'), /Relay command \/relay-add-check succeeded\./)
+    assert.match(await h.sendPrompt('/relay-add-check Lint | npm run lint | command | automated-required'), /Relay command \/relay-add-check succeeded\./)
+    assert.equal((await h.store.list())[0].checks.length, 2)
+    assert.match(await h.sendPrompt('/relay-remove-check Lint'), /Relay command \/relay-remove-check succeeded\./)
+    assert.equal((await h.store.list())[0].checks.length, 1)
+
+    await h.commands.get('relay-set-task-status').execute({ sessionID: 'parent', prompt: { text: '1 blocked' } })
+    assert.equal((await h.store.list())[0].tasks[0].status, 'blocked')
+    await h.commands.get('relay-set-task-status').execute({ sessionID: 'parent', prompt: { text: '1 pending' } })
+    assert.match(await h.sendPrompt('/relay-assign-task 1 builder'), /Relay command \/relay-assign-task succeeded\./)
+    assert.equal((await h.store.list())[0].tasks[0].owner?.role, 'builder')
+
+    await h.commands.get('relay-approve').execute({ sessionID: 'parent', prompt: { text: '' } })
+    await tick(); h.allow(); await tick()
+    assert.equal((await h.store.list())[0].phase, 'approved')
+
+    await h.commands.get('relay-start').execute({ sessionID: 'parent', prompt: { text: '' } })
+    assert.equal((await h.store.list())[0].phase, 'running')
+
+    await h.commands.get('relay-interrupt').execute({ sessionID: 'parent', prompt: { text: 'Need manual check' } })
+    let record = (await h.store.list())[0]
+    assert.equal(record.phase, 'interrupted')
+
+    record = await h.store.write(record.id, record.revision, next => {
+      next.phase = 'interrupted'
+      next.interruptReason = 'manual verification required: Visual check'
+      next.tasks[0].status = 'running'
+      next.tasks[0].owner = { role: 'reviewer' }
+    })
+    const future = new Date(Date.now() + 5000).toISOString()
+    const buildRun = await h.store.createRun({ recordID: record.id, taskID: record.tasks[0].id, role: 'builder', stage: 'build', attempt: 2, sessionID: 'bld-1', model: { providerID: 'test', id: 'build' }, status: 'reported', startedAt: future, endedAt: future, report: { outcome: 'done', summary: 'Built UI', checks: [] } })
+    await h.store.createEvidence({ recordID: record.id, taskID: record.tasks[0].id, checkID: record.checks[0].id, buildRunID: buildRun.id, result: 'unverified', source: 'adapter', reason: 'Playwright unavailable', screenshots: [], startedAt: 1000, endedAt: 2000, durationMs: 1000 })
+    const manualReply = await h.sendPrompt('/relay-manual-verify Verified desktop and mobile in local browser')
+    assert.match(manualReply, /Relay manual verification permission prompt opened/)
+    h.allow(); await tick()
+    const evidence = await h.store.listEvidence(record.id)
+    assert.equal(evidence.at(-1)?.source, 'permission-assert')
+    assert.equal(evidence.at(-1)?.result, 'manually verified')
+
+    await h.commands.get('relay-resume').execute({ sessionID: 'parent', prompt: { text: '' } })
+    assert.equal((await h.store.list())[0].phase, 'running')
+
+    assert.match(await h.sendPrompt('/relay-audit'), /Chat parity build: running/)
+    const exportedReply = await h.sendPrompt('/relay-export')
+    assert.match(exportedReply, /\.relay\/reports\/relay-[0-9a-f-]{8}\.md/)
+    const reportPath = join(dir, '.relay', 'reports', `relay-${record.id.slice(0, 8)}.md`)
+    assert.match(await readFile(reportPath, 'utf8'), /# Chat parity build/)
+
+    assert.match(await h.sendPrompt('/relay-validate-config'), /Limits: 1 running tasks, 2 fix cycles/)
+    await h.commands.get('relay-validate-config').execute({ sessionID: 'parent', prompt: { text: '' } })
+    assert.match(h.prompts.at(-1).text, /builder: test\/build/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+test('/relay-manual-verify and /relay-probe-image report actionable errors when ineligible or disabled', async () => {
+  const h = await harness()
+  await h.sendPrompt('/relay-new Check errors')
+  await assert.rejects(h.sendPrompt('/relay-manual-verify Checked'), /No manual verification check is currently waiting/)
+  await assert.rejects(h.sendPrompt('/relay-set-task-status 99 completed'), /Usage: \/relay-set-task-status/)
+  await assert.rejects(h.sendPrompt('/relay-assign-task 1 unknown'), /Usage: \/relay-assign-task/)
+  await assert.rejects(h.sendPrompt('/relay-remove-check missing'), /Usage: \/relay-remove-check/)
+})
+test('/relay-retry and /relay-resume unblock tasks, reset fixCycles and rescue deadlocked running records', async () => {
+  const h = await harness()
+  await h.sendPrompt('/relay-new Retry parity')
+  await h.sendPrompt('/relay-add-task First task')
+  await h.sendPrompt('/relay-add-task Second task')
+  await h.commands.get('relay-approve').execute({ sessionID: 'parent', prompt: { text: '' } })
+  await tick(); h.allow(); await tick()
+  await h.commands.get('relay-start').execute({ sessionID: 'parent', prompt: { text: '' } })
+  let record = (await h.store.list())[0]
+  // Simulate a deadlocked running record with 0 running tasks and 2 blocked tasks at maxed fixCycles
+  record = await h.store.write(record.id, record.revision, next => {
+    next.phase = 'running'
+    next.tasks[0].status = 'blocked'; next.tasks[0].fixCycles = 2; next.tasks[0].owner = { role: 'builder' }
+    next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2; next.tasks[1].owner = { role: 'reviewer' }
+  })
+  // Retry a single blocked task by number even while phase === 'running' (deadlocked); orchestrator immediately launches builder
+  assert.match(await h.sendPrompt('/relay-retry 2'), /Relay command \/relay-retry succeeded\./)
+  record = (await h.store.list())[0]
+  assert.equal(record.phase, 'running')
+  assert.equal(record.tasks[0].status, 'blocked')
+  assert.equal(record.tasks[1].status, 'running')
+  assert.equal(record.tasks[1].fixCycles, 0)
+  assert.equal(record.tasks[1].owner?.role, 'builder')
+
+  // Interrupt and block both, then /relay-resume auto-retries all blocked tasks (maxRunningTasks=1 starts task 1 and queues task 2)
+  record = await h.store.write(record.id, record.revision, next => {
+    next.phase = 'interrupted'
+    next.interruptReason = 'escalated: fix cycles exhausted'
+    next.tasks[0].status = 'blocked'; next.tasks[0].fixCycles = 2
+    next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 2
+  })
+  assert.match(await h.sendPrompt('/relay-resume'), /Relay command \/relay-resume succeeded\./)
+  record = (await h.store.list())[0]
+  assert.equal(record.phase, 'running')
+  assert.deepEqual(record.tasks.map(t => [t.status, t.fixCycles]), [['running', 0], ['pending', 0]])
+  await assert.rejects(h.sendPrompt('/relay-retry'), /No blocked tasks to retry/)
+})
+test('planner prompt includes small-task sizing, explicit non-goals, preflight guidance and reviewMode in status/config', async () => {
+  const h = await harness()
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Build a markdown parser' } })
+  const plannerPrompt = h.prompts.at(-1).text as string
+  assert.match(plannerPrompt, /1 focused concern \/ 1-2 files per task when practical, targeting ~5-10 minutes of builder work/)
+  assert.match(plannerPrompt, /Never bundle an entire multi-feature milestone or phase into one task/)
+  assert.match(plannerPrompt, /explicit non-goals and scope boundaries on heuristic, parser, or checker tasks/)
+  assert.match(plannerPrompt, /preflight: true only on task-scoped read-only precondition\/invariant checks/)
+  assert.match(plannerPrompt, /default saved Playwright screenshots strictly to the configured effective widths \(1280, 390\)/)
+  assert.match(plannerPrompt, /Separate viewport assertions from saved screenshots/)
+  assert.match(plannerPrompt, /max 40 PNGs \/ 50 MiB per check, 40 PNGs \/ 50 MiB combined per review/)
+  assert.match(plannerPrompt, /opt-in via --matrix or --all/)
+  assert.match(plannerPrompt, /Never write task descriptions that demand a default screenshot matrix whose total PNG count would exceed 40 per check or 40 combined across a review/)
+  assert.match(await h.sendPrompt('/relay-configure'), /worker inactivity timeout in minutes \(1-60, default 30; resets on tool\/model activity/)
+
+  assert.match(await h.sendPrompt('/relay-validate-config'), /review pragmatic/)
+  const saving = h.invoke('relay_config_set', { reviewMode: 'strict' }); await tick(); h.allow(); await saving
+  assert.match(await h.sendPrompt('/relay-validate-config'), /review strict/)
+  const status = (await h.invoke('relay_status')).content
+  assert.match(status, /review strict/)
+})
+test('/relay-retry with hint, /relay-set-task-scope, and workerTimeoutMs config work via chat commands', async () => {
+  const h = await harness()
+  const cfg = h.invoke('relay_config_set', { limits: { workerTimeoutMs: 600000 } })
+  await tick(); h.allow(); await cfg
+  assert.match(await h.sendPrompt('/relay-validate-config'), /Worker timeout: 10m/)
+
+  await h.sendPrompt('/relay-new Scope and hint')
+  await h.sendPrompt('/relay-add-task Fix parser | src/parser.ts')
+  assert.deepEqual((await h.store.list())[0].tasks[0].allowedPaths, ['src/parser.ts'])
+
+  // Update and clear task scope via /relay-set-task-scope
+  assert.match(await h.sendPrompt('/relay-set-task-scope 1 src/parser.ts, src/types.ts'), /Relay command \/relay-set-task-scope succeeded\./)
+  assert.deepEqual((await h.store.list())[0].tasks[0].allowedPaths, ['src/parser.ts', 'src/types.ts'])
+  await h.sendPrompt('/relay-set-task-scope 1 clear')
+  assert.equal((await h.store.list())[0].tasks[0].allowedPaths, undefined)
+
+  // Approve, start, block, then retry with a steering hint
+  await h.commands.get('relay-approve').execute({ sessionID: 'parent', prompt: { text: '' } })
+  await tick(); h.allow(); await tick()
+  await h.commands.get('relay-start').execute({ sessionID: 'parent', prompt: { text: '' } })
+  let record = (await h.store.list())[0]
+  record = await h.store.write(record.id, record.revision, next => {
+    next.phase = 'interrupted'
+    next.tasks[0].status = 'blocked'; next.tasks[0].fixCycles = 2
+  })
+  assert.match(await h.sendPrompt('/relay-retry 1 Use local fixture instead of HTTP'), /Relay command \/relay-retry succeeded\./)
+  record = (await h.store.list())[0]
+  assert.equal(record.tasks[0].retryHint, 'Use local fixture instead of HTTP')
+  assert.equal(record.tasks[0].status, 'running')
+  assert.equal(record.tasks[0].fixCycles, 0)
+  await assert.rejects(h.sendPrompt('/relay-set-task-scope 99 src/a.ts'), /Usage: \/relay-set-task-scope/)
 })

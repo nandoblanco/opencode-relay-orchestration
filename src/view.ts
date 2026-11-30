@@ -1,5 +1,5 @@
 import type { RecordInfo, RunInfo, Check, Evidence } from './model.ts'
-import { statuses, phaseActions, checkScope, isFinalTask } from './model.ts'
+import { statuses, phaseActions, checkScope, isFinalTask, isApproved } from './model.ts'
 export function approvalMessage(record?: RecordInfo) {
   const result = record?.approvalResult
   if (!result) return ''
@@ -65,9 +65,13 @@ export function interruptionMessage(reason?: string) {
   if (reason === 'escalated: screenshot inspection incomplete') return 'Screenshot inspection incomplete. The reviewer must inspect and list every attached screenshot by its exact name. Resolve the blocked task, then resume.'
   if (reason === 'escalated: screenshot review unavailable') return 'Screenshot review unavailable. Configure a reviewer model with image input and validate it or run the image probe, then resolve the blocked task and resume.'
   if (reason === 'escalated: screenshot changed after check') return 'Screenshot changed after check. Restore the verification output, resolve the blocked task and resume to recheck the screenshot before review.'
+  if (reason === 'escalated: worker timed out') return 'Worker timed out after inactivity. Inspect its session or retry with /relay-retry (or adjust limits.workerTimeoutMs in /relay-configure).'
+  if (reason.startsWith('escalated: screenshot cap exceeded')) return `Screenshot cap exceeded (${reason.slice(35).trim()}). Reduce saved screenshots to representative changed views, then use /relay-retry.`
   if (reason.startsWith('verification unavailable: ')) return `Verification unavailable: ${reason.slice(26)}. Configure the environment, then resume.`
   if (reason.startsWith('manual verification required: ')) return `Manual verification required: ${reason.slice(30)}. Record your verification, then resume.`
-  return reason.startsWith('escalated:') ? `Needs your attention: ${reason.slice(10).trim()}. Resolve the blocked task, then resume.` : `Interrupted: ${reason}`
+  if (reason.startsWith('preflight failed: ')) return `Preflight check failed before build: ${reason.slice(18)}. Fix the precondition, then resume.`
+  if (reason.startsWith('preflight unavailable: ')) return `Preflight check unavailable before build: ${reason.slice(23)}. Configure the environment, then resume.`
+  return reason.startsWith('escalated:') ? `Needs your attention: ${reason.slice(10).trim()}. Use /relay-retry (or Resume) to retry blocked tasks.` : `Interrupted: ${reason}`
 }
 export function evidenceTitle(title: string, limit = 40) {
   const clean = title.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim().replace(/[.\s]+$/, '')
@@ -75,7 +79,8 @@ export function evidenceTitle(title: string, limit = 40) {
   return points.length > limit ? points.slice(0, limit - 1).join('').replace(/[.\s]+$/, '') + '…' : clean
 }
 export function checkView(check: Check) {
-  return { ...check, label: check.policy === 'not-applicable' ? `Not applicable: ${check.reason}` : `${check.name} (${check.policy}${checkScope(check) === 'final' ? ', final gate' : ''})` }
+  const tags = [check.policy, ...(checkScope(check) === 'final' ? ['final gate'] : []), ...(check.preflight ? ['preflight'] : [])]
+  return { ...check, label: check.policy === 'not-applicable' ? `Not applicable: ${check.reason}` : `${check.name} (${tags.join(', ')})` }
 }
 export function canRecordManual(record: RecordInfo, taskID: string, check: Check, evidence: Evidence[], runs: RunInfo[]) {
   const task = record.tasks.find(task => task.id === taskID)
@@ -106,10 +111,11 @@ export function recordView(record?: RecordInfo, runs: RunInfo[] = []) {
   return record ? {
     title: record.title, revision: `Revision ${record.revision}`, location: record.location.directory,
     phase: `Phase: ${record.phase}`, reason: record.phase === 'cancelled' && record.cancelReason ? `Cancelled: ${record.cancelReason}` : record.phase === 'approved' ? 'Plan approved. Choose Start in the panel or TUI to begin work.' : interruptionMessage(record.interruptReason), actions: phaseActions(record), canAdd: ['draft', 'approved', 'interrupted'].includes(record.phase), canEdit: !['running', 'completed', 'cancelled'].includes(record.phase), canApprove: record.phase === 'draft',
+    canRetry: isApproved(record, 'plan') && record.tasks.some(task => task.status === 'blocked') && (record.phase === 'interrupted' || record.phase === 'approved' || (record.phase === 'running' && !record.tasks.some(task => task.status === 'running'))),
     canSignOff: record.phase === 'running' && record.tasks.length > 0 && record.tasks.every(task => task.status === 'completed'), tokens: tokensMessage(runs), plannerTokens: plannerTokensMessage(record),
     tasks: record.tasks.map(task => taskView(task, runs)),
     approvals: [...(record.approvals.length > 3 ? [`(${record.approvals.length - 3} earlier)`] : []), ...record.approvals.slice(-3).map(approval => `Plan approved for revision ${approval.revision} at ${formatTimestamp(approval.approvedAt)} (permission assert)`)],
-  } : { title: 'No relay record', revision: '', location: '', phase: '', reason: '', actions: [], canAdd: false, canEdit: false, canApprove: false, canSignOff: false, tokens: '', plannerTokens: '', tasks: [], approvals: [] }
+  } : { title: 'No relay record', revision: '', location: '', phase: '', reason: '', actions: [], canAdd: false, canEdit: false, canApprove: false, canRetry: false, canSignOff: false, tokens: '', plannerTokens: '', tasks: [], approvals: [] }
 }
 export function renderStatus(record?: RecordInfo, runs: RunInfo[] = [], evidence: Evidence[] = []) {
   const view = recordView(record, runs)
@@ -120,5 +126,6 @@ export function renderStatus(record?: RecordInfo, runs: RunInfo[] = [], evidence
     return `${task.label}: ${task.title}\n  ${task.stage}${task.attempt ? `, attempt ${task.attempt}` : ''}${task.owner ? `, owner ${task.owner.role}` : ''}${task.scope ? `\n  ${task.scope}` : ''}${shown ? `\n  ${shown}` : ''}${task.findings ? `\n  ${task.findings}` : ''}${task.checks ? `\n  ${task.checks}` : ''}`
   }), ...(view.tasks.length > 12 ? [`(+${view.tasks.length - 12} more tasks)`] : [])].join('\n')
   const verification = record?.checks.length ? ['Verification', ...record.checks.slice(0, 12).flatMap(check => [checkView(check).label, `  Command: ${check.command}`, ...(check.policy === 'not-applicable' ? [] : record.tasks.slice(0, 12).map(task => { const latest = evidence.findLast(item => item.taskID === task.id && item.checkID === check.id); const item = evidenceView(check, latest, runs, checkScope(check) === 'final' && !isFinalTask(record, task.id)); return `  ${evidenceTitle(task.title)}: ${item.label}${item.screenshots ? `; ${item.screenshots}` : ''}` }))]), ...(record.checks.length > 12 ? [`(+${record.checks.length - 12} more checks)`] : [])].join('\n') : ''
-  return [[view.title, view.revision, view.location, view.phase, view.reason, view.tokens, view.plannerTokens].filter(Boolean).join('\n'), tasks, ...(verification ? [verification] : []), ...(view.approvals.length ? [['Approvals', ...view.approvals].join('\n')] : []), ...(view.actions.length ? [`Actions:\n${view.actions.map(action => `relay-${action === 'complete' ? 'signoff' : action}`).join('\n')}`] : [])].join('\n\n')
+  const actionList = [...view.actions.map(action => `relay-${action === 'complete' ? 'signoff' : action}`), ...(view.canRetry ? ['relay-retry'] : [])]
+  return [[view.title, view.revision, view.location, view.phase, view.reason, view.tokens, view.plannerTokens].filter(Boolean).join('\n'), tasks, ...(verification ? [verification] : []), ...(view.approvals.length ? [['Approvals', ...view.approvals].join('\n')] : []), ...(actionList.length ? [`Actions:\n${actionList.join('\n')}`] : [])].join('\n\n')
 }
