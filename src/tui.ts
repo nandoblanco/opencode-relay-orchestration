@@ -4,7 +4,7 @@ import { createElement, createTextNode, insert, insertNode, setProp, effect, typ
 import { createSignal, createEffect, createRoot } from 'solid-js'
 import { RelayRpc, type RelayApi } from './rpc.ts'
 import { phaseActions, isFinalTask, checkScope, type RecordInfo, type PhaseAction, type Owner, type RunInfo, type Evidence, type Check } from './model.ts'
-import { canRecordManual, checkView, evidenceView, evidenceTitle } from './view.ts'
+import { canRecordManual, checkView, evidenceView, evidenceTitle, parseCheckEditPatch } from './view.ts'
 import { renderStatus, recordView, failureMessage, visibleError, approvalMessage, pendingMessage, signOffMessage, signOffError } from './view.ts'
 import { formatTimeout, type ConfigReport, type RoleCheck } from './config.ts'
 import { auditSummary } from './report.ts'
@@ -274,6 +274,7 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
                 line(policyText, p.subtle),
               ),
               line(`${check.adapter}: ${check.command}`, p.muted),
+              ...(check.cwd ? [line(`cwd: ${check.cwd}`, p.subtle)] : []),
             ]
             if (check.policy !== 'not-applicable') {
               for (const task of current.tasks) {
@@ -349,13 +350,25 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
       const current = record(); if (!current || !['draft', 'interrupted'].includes(current.phase)) return
       const name = await ctx.ui.dialog.prompt({ title: 'Check name' }); if (!name?.trim()) return
       const command = await ctx.ui.dialog.prompt({ title: 'Check command' }); if (!command?.trim()) return
+      const cwdInput = await ctx.ui.dialog.prompt({ title: 'Working directory (optional, repo-relative; blank for repo root)' })
+      if (cwdInput === null || cwdInput === undefined) return
       const adapter = await ctx.ui.dialog.prompt({ title: 'Adapter: command or playwright' }); if (!adapter) return
       const policy = await ctx.ui.dialog.prompt({ title: 'Policy: automated-required, manual-allowed or not-applicable' }); if (!policy) return
       const scopeInput = await ctx.ui.dialog.prompt({ title: 'Scope: task or final (blank for task)' })
       const scope = scopeInput?.trim() || 'task'
       const reason = policy === 'not-applicable' ? await ctx.ui.dialog.prompt({ title: 'Not applicable reason' }) : undefined
       if (!['command', 'playwright'].includes(adapter) || !['automated-required', 'manual-allowed', 'not-applicable'].includes(policy) || !['task', 'final'].includes(scope) || policy === 'not-applicable' && !reason?.trim()) { ctx.ui.toast.show({ message: 'Choose a listed adapter, policy and scope (task or final), with a reason when not applicable.', variant: 'error' }); return }
-      await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'addCheck', check: { id: crypto.randomUUID(), name: name.trim(), command: command.trim(), adapter: adapter as Check['adapter'], policy: policy as Check['policy'], ...(scope === 'final' ? { scope: 'final' } : {}), ...(reason ? { reason: reason.trim() } : {}) } } }, options()))
+      await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'addCheck', check: { id: crypto.randomUUID(), name: name.trim(), command: command.trim(), ...(cwdInput.trim() ? { cwd: cwdInput.trim() } : {}), adapter: adapter as Check['adapter'], policy: policy as Check['policy'], ...(scope === 'final' ? { scope: 'final' } : {}), ...(reason ? { reason: reason.trim() } : {}) } } }, options()))
+    } },
+    { id: 'relay-edit-check', title: 'Edit relay check', description: 'Edit a verification check in draft or interrupted phase.', enabled: () => ['draft', 'interrupted'].includes(record()?.phase ?? '') && Boolean(record()?.checks.length), palette: true, slash: { name: 'relay-edit-check' }, run: async () => {
+      const current = record(); if (!current || !['draft', 'interrupted'].includes(current.phase) || !current.checks.length) return
+      const number = await ctx.ui.dialog.prompt({ title: 'Check number', description: current.checks.map((check, index) => `${index + 1}: ${check.name}${check.cwd ? ` [cwd: ${check.cwd}]` : ''}`).join('\n') })
+      const check = current.checks[Number(number) - 1]; if (!number || !check) return
+      const raw = await ctx.ui.dialog.prompt({ title: 'Check updates (field=value | ...)', description: `Current: command=${check.command}${check.cwd ? ` | cwd=${check.cwd}` : ''} | adapter=${check.adapter} | policy=${check.policy} | scope=${checkScope(check)}\nFields: name, command, cwd (blank to clear), adapter, policy, scope, preflight, reason` })
+      if (!raw?.trim()) return
+      const parsed = parseCheckEditPatch(raw.split('|'))
+      if (!parsed.ok) { ctx.ui.toast.show({ message: parsed.message, variant: 'error' }); return }
+      await run(() => api().mutate({ recordID: current.id, expectedRevision: current.revision, op: { type: 'updateCheck', checkID: check.id, patch: parsed.patch } }, options()))
     } },
     { id: 'relay-remove-check', title: 'Remove relay check', description: 'Remove a verification check in draft or interrupted phase.', enabled: () => ['draft', 'interrupted'].includes(record()?.phase ?? ''), palette: true, slash: { name: 'relay-remove-check' }, run: async () => {
       const current = record(); if (!current || !['draft', 'interrupted'].includes(current.phase)) return

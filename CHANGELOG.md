@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.0 (2026-12-01)
+
+- Automatically recover failed Neon planner, builder, reviewer, and explorer executions on the exact model captured at `/relay` start, preserving variant, session restrictions, and human approval gates. Check child failure outcomes before missing-report nudges, validate reviewer fallback capabilities, and stop after one fallback instead of looping.
+
+- Add `/relay --session-model <task>` to bypass the configured planner for one run and `/relay --session-model` to recover an existing draft on its captured starting model and variant, preserving tasks, checks, saved role settings, and approval gates. Document explicit recovery for model-response failures and add command/plain-chat regression coverage.
+- Add optional repo-relative `cwd` on verification `Check` (`model`, `rpc`, `store`, `verify`, `planner`, `server`, `view`, `report`, GUI, and TUI) while preserving `schemaVersion: 3` backward compatibility:
+  - Validate `cwd` is strictly repo-relative (rejecting absolute paths and `..` traversal escaping the workspace directory).
+  - Resolve `check.cwd` (and relative Playwright `screenshotDir`) against the record directory in `src/verify.ts`, failing with a dedicated `check cwd not found: <cwd>` reason when the directory is missing at runtime.
+  - Display `cwd` in `/relay-status`, plan approval prompts, GUI check cards, TUI verification view, and Markdown audit exports when set.
+- Add single-step verification check editing (`updateCheck` op + `/relay-edit-check <check# or name> | <field=value> [| ...]`, inline GUI **Edit** check form, and TUI `relay-edit-check` command) in `draft` and `interrupted` phases, validating unique names and preserving completed tasks' existing review approvals in `interrupted` phase.
+- Add explicit check-command linting shared across `relay_plan_add`, `addCheck`, and `updateCheck` rejecting known broken subdirectory CLI traps (such as `npm --prefix ... pack`) with actionable `cwd` / `npm pack --dry-run ./<dir>` guidance.
+- Update planner instructions (`src/planner.ts`) to prefer `cwd` for subdirectory checks and verify CLI flags before deferring `scope: "final"` checks, and add `/relay-edit-check` alongside `/relay-remove-check` in `src/orchestrator.ts` recovery hints.
+- Harden reviewer prompt context and rules in `src/orchestrator.ts`: forbid blocking (`major`) findings that require edits outside `task.allowedPaths`, inject a compact sanitized `Remaining pending plan tasks:` list (capped at 10 entries with `(+N more)`, omitted when none exist) forbidding blocking findings that duplicate downstream pending work, and narrow the Playwright screenshot requirement strictly to rendered browser/webview HTML/CSS/DOM changes (excluding native host APIs such as VS Code `showWarningMessage`/`showErrorMessage`/`showQuickPick`, CLI prompts, and tasks noting no rendered web UI changed).
+- Update `README.md` for 24 chat commands, 23 TUI commands, `/relay-edit-check`, and check working-directory examples; clarify the GUI helper text for relative `cwd` and Playwright screenshot paths and rebuild `dist/gui-experimental.cjs`.
+
 ## 1.1.0 (2026-11-30)
 
 - Achieve full GUI/TUI-to-chat command parity across Desktop, CLI, and Mobile: register all 23 Relay slash commands (`/relay`, `/relay-configure`, `/relay-status`, `/relay-new`, `/relay-approve`, `/relay-withdraw`, `/relay-start`, `/relay-interrupt`, `/relay-resume`, `/relay-retry`, `/relay-cancel`, `/relay-signoff`, `/relay-add-task`, `/relay-set-task-scope`, `/relay-set-task-status`, `/relay-assign-task`, `/relay-add-check`, `/relay-remove-check`, `/relay-manual-verify`, `/relay-audit`, `/relay-export`, `/relay-validate-config`, `/relay-probe-image`) in both `ctx.command.transform` (Desktop/CLI `/` picker) and `ctx.session.hook('prompt')` (plain-text Mobile chat and multi-line `/relay` prompts), including non-blocking `relay.signoff` and `relay.verify` permission prompts.

@@ -70,9 +70,9 @@ test('audit preserves closing HTML/XML tags while redacting angle-bracketed path
   assert.ok(markdown.includes(`- ${longTitle}; completed`))
   assert.ok(markdown.includes('## Evidence\n- Update footer element and verify responsive breakpoints across desktop…: Browser'))
   assert.ok(markdown.includes('## Reviews\n- Update footer element and verify responsive breakpoints across desktop…; attempt 1; approve: Checked &lt;/footer&gt;'))
-  record.checks = [{ id: 'check', name: 'Browser', adapter: 'playwright', policy: 'automated-required', scope: 'final', command: 'npm test' }]
+  record.checks = [{ id: 'check', name: 'Browser', adapter: 'playwright', policy: 'automated-required', scope: 'final', cwd: 'packages/web', command: 'npm test' }]
   record.tasks = [{ id: 'task', title: longTitle, status: 'completed', fixCycles: 0, updatedAt: record.updatedAt, allowedPaths: ['src/footer.ts', 'src/styles/'] }]
   const finalMd = auditMarkdown(record, [run], [evidence])
-  assert.ok(finalMd.includes('## Checks\n- Browser; playwright; automated-required; final gate; command: npm test'))
+  assert.ok(finalMd.includes('## Checks\n- Browser; playwright; automated-required; final gate; cwd: packages/web; command: npm test'))
   assert.ok(finalMd.includes(`- ${longTitle}; completed; owner unassigned; fix cycles 0; scope: src/footer.ts, src/styles/`))
 })

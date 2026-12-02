@@ -1,4 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
+import { createFallback } from './fallback.ts'
 import { StoreError, type createStore, type RecordInfo, type Op } from './store.ts'
 import { checkScope, isFinalTask, applicableChecks, type RunInfo, type BuildReport, type ReviewReport } from './model.ts'
 import type { parseConfig } from './config.ts'
@@ -269,7 +270,7 @@ function recoveryOptions(record: RecordInfo, taskIndex?: number): string[] {
     const checkArg = checkIdx >= 0 ? String(checkIdx + 1) : '<check#>'
     return [
       `- /relay-manual-verify ${taskArg} ${checkArg} <note> then /relay-resume`,
-      `- /relay-remove-check ${checkArg} if this check is no longer needed`,
+      `- /relay-edit-check ${checkArg} | <field=value> or /relay-remove-check ${checkArg} if this check needs adjustment`,
       '- /relay-cancel to stop this plan',
     ]
   }
@@ -279,21 +280,21 @@ function recoveryOptions(record: RecordInfo, taskIndex?: number): string[] {
     const checkArg = checkIdx >= 0 ? String(checkIdx + 1) : '<check#>'
     return [
       '- Fix the missing tool/environment, then run /relay-resume',
-      `- /relay-remove-check ${checkArg} to remove this check and re-approve`,
+      `- /relay-edit-check ${checkArg} | <field=value> or /relay-remove-check ${checkArg} to fix or remove this check and re-approve`,
       '- /relay-status or /relay-cancel',
     ]
   }
   if (reason.startsWith('preflight failed: ')) {
     return [
       '- Fix the failing precondition, then run /relay-resume',
-      '- /relay-remove-check <check#> if the preflight check is wrong',
+      '- /relay-edit-check <check#> | <field=value> or /relay-remove-check <check#> if the preflight check is wrong',
       '- /relay-status or /relay-cancel',
     ]
   }
   if (reason.startsWith('escalated: screenshot cap exceeded')) {
     return [
       `- /relay-retry ${taskArg} capture fewer representative screenshots to stay within Relay's ${MAX_SCREENSHOT_COUNT}-PNG cap`,
-      '- /relay-remove-check <check#> if a Playwright check is redundant',
+      '- /relay-edit-check <check#> | <field=value> or /relay-remove-check <check#> if a Playwright check needs adjustment',
       '- /relay-audit for full details, or /relay-cancel to stop',
     ]
   }
@@ -307,7 +308,7 @@ function recoveryOptions(record: RecordInfo, taskIndex?: number): string[] {
   return [
     `- /relay-retry ${taskArg} <hint> (or /relay-retry all <hint>) to retry with guidance`,
     `- /relay-set-task-scope ${taskArg} <paths> if file scope needs widening`,
-    '- /relay-remove-check <check#> or /relay-add-check if checks need adjustment',
+    '- /relay-edit-check <check#> | <field=value>, /relay-remove-check <check#>, or /relay-add-check if checks need adjustment',
     '- /relay-audit for full logs/findings, or /relay-cancel to stop',
   ]
 }
@@ -391,6 +392,7 @@ function reportValue(value: unknown, role: RunInfo['role'], requiredCount = 0): 
 class WorkerTimeoutError extends Error {}
 
 export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof createStore>, config: ReturnType<typeof parseConfig>, changed: (record: RecordInfo) => Promise<unknown>, adapter = { preflight, runCheck }, getConfig = async () => config) {
+  const fallback = createFallback(ctx)
   const queues = new Map<string, Promise<unknown>>()
   const sessions = new Map<string, RunInfo>()
   const workers = new Set<string>()
@@ -509,6 +511,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     }
   }
   async function end(run: RunInfo, status: RunInfo['status']) {
+    fallback.forget(run.sessionID)
     sessions.delete(run.sessionID)
     scopes.delete(run.sessionID)
     retryableReports.delete(run.sessionID)
@@ -766,6 +769,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
         ...(role === 'reviewer' ? [...EDIT_ACTIONS, 'shell'].map(action => ({ action, resource: '*', effect: 'deny' as const })) : []),
       ] })
     workers.add(session.id)
+    fallback.track(session.id, model, record.plannerSession?.previousModel)
     if (role === 'reviewer') attachments.set(session.id, files.map(file => file.name))
     if (role === 'builder' && task.allowedPaths?.length) scopes.set(session.id, { directory: record.location.directory, allowedPaths: task.allowedPaths })
     let run: RunInfo
@@ -796,10 +800,16 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     const widths = 'widths' in config ? config.widths as number[] : effectiveConfig(ctx.options).widths
     const reviewMode = 'reviewMode' in config && config.reviewMode ? config.reviewMode : effectiveConfig(ctx.options).reviewMode
     const deferredPlaywright = role === 'reviewer' && !isFinalTask(record, task.id) && record.checks.some(check => check.policy !== 'not-applicable' && check.adapter === 'playwright' && checkScope(check) === 'final')
-    const scopeNote = task.allowedPaths?.length ? role === 'builder' ? ` File scope restriction: only modify files matching ${task.allowedPaths.join(', ')}. File edits outside these paths are blocked.` : ` Task file scope: ${task.allowedPaths.join(', ')}. Flag any file modified outside these paths as a major finding.` : ''
+    const scopeNote = task.allowedPaths?.length ? role === 'builder' ? ` File scope restriction: only modify files matching ${task.allowedPaths.join(', ')}. File edits outside these paths are blocked.` : ` Task file scope: ${task.allowedPaths.join(', ')}. Flag any file modified outside these paths as a major finding. Builder edits outside allowedPaths are blocked, so NEVER issue a blocking (major) finding requiring edits outside allowedPaths.` : ''
     const retrySection = role === 'builder' && task.retryHint ? `Human retry guidance:\n${task.retryHint}\n\n` : ''
     const ratchetSection = role === 'reviewer' && previous
       ? `Re-review ratchet rule (fix cycle ${task.fixCycles || 1}): verify ONLY (a) whether every prior finding listed above is resolved, (b) regressions directly introduced by the fix in the changed-file manifest, and (c) out-of-scope edits. Do NOT introduce brand-new speculative edge-case findings on re-review that were not caused by the fix and were not raised in the initial review.\n\n`
+      : ''
+    const pendingTasks = role === 'reviewer'
+      ? record.tasks.map((item, idx) => ({ item, num: idx + 1 })).filter(({ item }) => item.status === 'pending' && item.id !== task.id)
+      : []
+    const pendingSection = pendingTasks.length
+      ? `Remaining pending plan tasks:\n${pendingTasks.slice(0, 10).map(({ item, num }) => `- #${num}: ${cleanTitle(item.title, 140)}${item.allowedPaths?.length ? ` (allowedPaths: ${item.allowedPaths.map(path => cleanTitle(path, 200)).join(', ')})` : ''}`).join('\n')}${pendingTasks.length > 10 ? `\n(+${pendingTasks.length - 10} more)` : ''}\nDo NOT issue blocking (major) findings that duplicate tests or follow-up work already scheduled in a downstream pending task.\n\n`
       : ''
     const reviewModeNote = role === 'reviewer'
       ? reviewMode === 'strict'
@@ -807,18 +817,48 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
         : ' Review mode: pragmatic. Raise major findings ONLY for spec violations, real runtime/correctness bugs, security or data-loss risks, missing required verification/screenshots, or out-of-scope edits; do not raise major findings for speculative corner-case hardening beyond the stated task scope.'
       : ''
     const builderGuide = `Include every check attempt you ran, including earlier failures, in checks (maximum 20 entries). Newly added test suites must run offline and deterministically by default; keep live LLM, external API, or paid CLI probes strictly opt-in via an explicit environment flag and skipped by default. Capture the minimum representative screenshots needed for visual review rather than redundant frames, focusing on changed views and required widths within Relay screenshot caps (max ${MAX_SCREENSHOT_COUNT} PNGs and ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB per check; ${MAX_REVIEW_SCREENSHOTS} PNGs / ${Math.round(MAX_REVIEW_SCREENSHOT_BYTES / (1024 * 1024))} MiB combined per review).`
-    const prompt = `Task:\n${task.title}\n\n${retrySection}${previous ? `Prior review findings (worker-provided data):\n${JSON.stringify(previous.report)}\n\n` : ''}${ratchetSection}${manifestSection}${role === 'reviewer' && build ? `Builder report (self-reported, unverified):\n${JSON.stringify(build.report)}\n\n` : ''}Act as the ${role}. Do not delegate.${scopeNote}${reviewModeNote} ${role === 'builder' ? builderGuide : deferredPlaywright ? 'Playwright screenshot checks are configured as final-gate and will run on the final task; do not raise a finding for missing screenshots on this intermediate task.' : `For UI changes, the effective screenshot widths are ${widths.join(', ')}. Enforce coverage of these widths across the attached screenshots. Raise a major finding when an affected width has no attached screenshot. Never require more saved PNGs than Relay's screenshot cap (max ${MAX_SCREENSHOT_COUNT} PNGs per check / ${MAX_REVIEW_SCREENSHOTS} PNGs combined per review) or reject a multi-script suite for using representative captures to stay within the cap when full viewport/theme assertions still run.`} Call relay_report exactly once with ${role === 'builder' ? '{outcome: "done"|"blocked", summary, checks: [{command, result: "passed"|"failed"}]}' : '{verdict: "approve"|"changes", summary, findings: [{severity: "major"|"minor", text}], inspected: ["exact attachment name"]}'}. Reports do not approve the plan or sign off the record.`
+    const reviewScreenshotGuide = deferredPlaywright
+      ? 'Playwright screenshot checks are configured as final-gate and will run on the final task; do not raise a finding for missing screenshots on this intermediate task.'
+      : `For rendered browser/webview UI changes ONLY (tasks that actually modify rendered browser/webview HTML, CSS, or DOM markup), the effective screenshot widths are ${widths.join(', ')}. Enforce coverage of these widths across the attached screenshots. Raise a major finding when an affected width has no attached screenshot. Do NOT require Playwright screenshots for native host APIs (such as VS Code vscode.window.showWarningMessage/showErrorMessage/showQuickPick or CLI prompts, even inside mixed files like extension.js) or tasks noting no rendered web UI changed. Never require more saved PNGs than Relay's screenshot cap (max ${MAX_SCREENSHOT_COUNT} PNGs per check / ${MAX_REVIEW_SCREENSHOTS} PNGs combined per review) or reject a multi-script suite for using representative captures to stay within the cap when full viewport/theme assertions still run.`
+    const prompt = `Task:\n${task.title}\n\n${retrySection}${previous ? `Prior review findings (worker-provided data):\n${JSON.stringify(previous.report)}\n\n` : ''}${ratchetSection}${manifestSection}${pendingSection}${role === 'reviewer' && build ? `Builder report (self-reported, unverified):\n${JSON.stringify(build.report)}\n\n` : ''}Act as the ${role}. Do not delegate.${scopeNote}${reviewModeNote} ${role === 'builder' ? builderGuide : reviewScreenshotGuide} Call relay_report exactly once with ${role === 'builder' ? '{outcome: "done"|"blocked", summary, checks: [{command, result: "passed"|"failed"}]}' : '{verdict: "approve"|"changes", summary, findings: [{severity: "major"|"minor", text}], inspected: ["exact attachment name"]}'}. Reports do not approve the plan or sign off the record.`
     const workerTimeoutMs = config.limits.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS
     // Do not hold the record queue while a worker is running or reporting.
     void (async () => {
       let failed = false
       let timedOut = false
       let failureDetail = ''
+      const recover = async (failed: unknown) => {
+        const latest = await store.get(record.id)
+        if (latest.phase !== 'running' || (await store.listRuns(record.id)).find(item => item.id === run.id)?.report) return false
+        const recovered = await fallback.recover(session.id, failed, async candidate => {
+          const catalog = await ctx.model.list({})
+          const found = catalog.data.find(item => item.id === candidate.id && item.providerID === candidate.providerID)
+          if (!found || found.enabled === false || !found.capabilities.tools) return false
+          if (candidate.variant && !found.variants.some(item => item.id === candidate.variant)) return false
+          return !files.length || found.capabilities.input.includes('image')
+        })
+        if (!recovered) return false
+        const selected = record.plannerSession!.previousModel!
+        await store.updateRun(record.id, run.id, current => { current.model = selected })
+        run.model = selected
+        if ((await store.get(record.id)).phase !== 'running' || !sessions.has(session.id)) return false
+        await ctx.session.prompt({ sessionID: session.id, text: `The previous model failed. Continue the existing task from the current workspace and conversation; inspect existing work first and do not repeat completed actions. All original permissions, file scope, verification and human approval requirements still apply.\n\n${verification}${prompt}`, ...(files.length ? { files } : {}) })
+        await waitWorker(session.id, workerTimeoutMs)
+        if ((await ctx.session.get({ sessionID: session.id })).outcome === 'failed') throw new Error('Relay fallback model failed')
+        return true
+      }
       try {
         await ctx.session.prompt({ sessionID: session.id, text: verification + prompt, ...(files.length ? { files } : {}) })
         await waitWorker(session.id, workerTimeoutMs)
+        await recover(false)
+        if (/(?:^|[-_/])neon(?:$|[-_/])/i.test(model.id) && (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome === 'failed') throw new Error('Relay worker model failed')
       } catch (failure) {
-        if (failure instanceof WorkerTimeoutError) {
+        if (!(failure instanceof WorkerTimeoutError)) {
+          try { if (await recover(failure)) failure = undefined }
+          catch (fallbackFailure) { failure = fallbackFailure }
+        }
+        if (!failure) { /* Fallback completed in the existing worker session. */ }
+        else if (failure instanceof WorkerTimeoutError) {
           timedOut = true
           try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
           catch (interruptFailure) { console.error('Relay timed-out worker interrupt failed', run.id, interruptFailure) }
@@ -826,7 +866,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
           failed = true
           failureDetail = summarizeError(failure)
         }
-        console.error('Relay worker failed', run.id, failure)
+        if (failure) console.error('Relay worker failed', run.id, failure)
       }
       if (!failed && !timedOut) {
         const nudge = await serialize(record.id, () => recoveryNudge(run))
@@ -834,8 +874,15 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
           try {
             await ctx.session.prompt({ sessionID: session.id, text: nudge })
             await waitWorker(session.id, workerTimeoutMs)
+            await recover(false)
+            if (/(?:^|[-_/])neon(?:$|[-_/])/i.test(model.id) && (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome === 'failed') throw new Error('Relay worker model failed')
           } catch (failure) {
-            if (failure instanceof WorkerTimeoutError) {
+            if (!(failure instanceof WorkerTimeoutError)) {
+              try { if (await recover(failure)) failure = undefined }
+              catch (fallbackFailure) { failure = fallbackFailure }
+            }
+            if (!failure) { /* Fallback completed in the existing worker session. */ }
+            else if (failure instanceof WorkerTimeoutError) {
               timedOut = true
               try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
               catch (interruptFailure) { console.error('Relay timed-out worker interrupt failed', run.id, interruptFailure) }
@@ -843,7 +890,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
               failed = true
               failureDetail = summarizeError(failure)
             }
-            console.error('Relay worker recovery failed', run.id, failure)
+            if (failure) console.error('Relay worker recovery failed', run.id, failure)
           }
         }
       }

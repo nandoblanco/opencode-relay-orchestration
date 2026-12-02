@@ -65,7 +65,7 @@ test('planner cancel rejects invalid reason and non-draft, accepts 500 sanitized
   await h.invoke('relay_plan_cancel', { reason: 'x'.repeat(500) })
   assert.equal((await h.store.get(record.id)).cancelReason!.length, 500)
 })
-for (const mode of ['valid', 'no-model', 'no-session-model', 'switch-failure', 'create-failure']) test(`planner model ${mode}`, async t => {
+for (const mode of ['valid', 'no-model', 'no-session-model', 'switch-failure', 'create-failure', 'session-override']) test(`planner model ${mode}`, async t => {
   t.mock.method(console, 'error', () => {})
   const store = createStore(memoryStorage(), { directory: '/project', projectID: 'project' })
   const events: string[] = []; let command: any
@@ -75,14 +75,14 @@ for (const mode of ['valid', 'no-model', 'no-session-model', 'switch-failure', '
   } as unknown as Plugin.Context
   if (mode === 'create-failure') t.mock.method(store, 'create', async () => { throw Error('create failed') })
   await registerPlanner(ctx, { store, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: () => false, pending: () => false, model: mode === 'no-model' ? undefined : model, requestPlan: async () => { throw Error('unused') } })
-  const work = command.execute({ sessionID: 'parent', prompt: { text: 'Task' } })
+  const work = command.execute({ sessionID: 'parent', prompt: { text: mode === 'session-override' ? '--session-model Task' : 'Task' } })
   if (mode === 'create-failure') {
     await assert.rejects(work, /create failed/)
     assert.equal((await store.list()).length, 0)
     assert.deepEqual(events, ['switch:planner', 'switch:original'])
   } else {
     await work
-    assert.deepEqual(events, ['no-model', 'no-session-model'].includes(mode) ? ['prompt'] : ['switch:planner', 'prompt'])
+    assert.deepEqual(events, ['no-model', 'no-session-model', 'session-override'].includes(mode) ? ['prompt'] : ['switch:planner', 'prompt'])
     const tracking = (await store.list())[0].plannerSession!
     assert.equal(tracking.model?.id, mode === 'no-session-model' ? undefined : mode === 'valid' ? 'planner' : 'original')
     assert.equal(tracking.previousModel?.id, mode === 'no-session-model' ? undefined : 'original'); assert.equal(tracking.tokensAtStart.input, 1)
@@ -90,7 +90,61 @@ for (const mode of ['valid', 'no-model', 'no-session-model', 'switch-failure', '
     assert.equal((await store.list()).length, 1)
   }
 })
-for (const mode of ['success', 'missing', 'abort', 'timeout']) test(`explorer ${mode}: read-only child, bounded wait and tokens`, async t => {
+for (const plain of [false, true]) test(`session-model recovery preserves draft and starting variant, plain=${plain}`, async () => {
+  const h = await harness(false, true)
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Keep existing task' } })
+  await h.invoke('relay_plan_add', { tasks: ['Existing task'] })
+  let record = (await h.store.list())[0]
+  await h.store.updatePlanner(record.id, tracking => { tracking.previousModel = { providerID: 'test', id: 'original', variant: 'high' } })
+  const selected: unknown[] = []
+  const switchModel = h.ctx.session.switchModel
+  h.ctx.session.switchModel = async input => { selected.push(input.model); return switchModel(input) }
+  if (plain) assert.match(await h.sendPrompt('/relay --session-model'), /Continue brainstorming and planning Relay draft/)
+  else await h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } })
+  record = await h.store.get(record.id)
+  assert.deepEqual(selected, [{ providerID: 'test', id: 'original', variant: 'high' }])
+  assert.equal((await h.store.list()).length, 1)
+  assert.equal(record.tasks.length, 1)
+  assert.equal(record.tasks[0].title, 'Existing task')
+  assert.deepEqual(record.plannerSession!.model, record.plannerSession!.previousModel)
+  assert.ok(record.plannerSession!.restoredAt)
+  assert.equal((h.ctx.options as any).roles.planner.id, 'planner')
+  await h.invoke('relay_plan_cancel', { reason: 'Test complete' })
+  assert.deepEqual(h.switches, ['planner', 'original'])
+})
+test('plain session-model override creates a clean title without changing configured planner', async () => {
+  const h = await harness(false, true)
+  assert.match(await h.sendPrompt('/relay --session-model\nUse my current model'), /^Brainstorm and plan/)
+  const record = (await h.store.list())[0]
+  assert.equal(record.title, 'Use my current model')
+  assert.equal(record.plannerSession!.model!.id, 'original')
+  assert.deepEqual(h.switches, [])
+  assert.equal((h.ctx.options as any).roles.planner.id, 'planner')
+})
+for (const mode of ['missing-model', 'approved', 'pending', 'switch-failure']) test(`session-model recovery rejects ${mode} without changing the draft`, async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness(false, true)
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Recovery guards' } })
+  await h.invoke('relay_plan_add', { tasks: ['Existing task'] })
+  const record = (await h.store.list())[0]
+  if (mode === 'missing-model') await h.store.updatePlanner(record.id, tracking => { delete tracking.previousModel })
+  if (mode === 'approved') await h.store.write(record.id, record.revision, current => { current.phase = 'approved' })
+  if (mode === 'pending') { await h.invoke('relay_plan_submit'); await tick() }
+  if (mode === 'switch-failure') t.mock.method(h.ctx.session, 'switchModel', async () => { throw Error('switch failed') })
+  const before = await h.store.get(record.id)
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } }), mode === 'missing-model' ? /no captured starting model/ : mode === 'switch-failure' ? /switch failed/ : /requires a draft/)
+  assert.deepEqual(await h.store.get(record.id), before)
+  assert.equal(h.prompts.length, 1)
+  if (mode === 'pending') { h.reject(); await tick() }
+})
+test('session-model recovery without a draft does not switch models or create records', async () => {
+  const h = await harness(false, true)
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } }), /No active Relay record/)
+  assert.deepEqual(h.switches, [])
+  assert.deepEqual(h.prompts, [])
+  assert.deepEqual(await h.store.list(), [])
+})
+for (const mode of ['success', 'missing', 'abort', 'timeout', 'neon']) test(`explorer ${mode}: read-only child, bounded wait and tokens`, async t => {
   if (mode === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] })
   const store = createStore(memoryStorage(), { directory: '/project', projectID: 'project' }); const record = await store.create('Explore', 'parent')
   const tools = new Map<string, any>(); const children: any[] = []; const prompts: any[] = []; const interrupted: string[] = []; const controller = new AbortController()
@@ -98,22 +152,31 @@ for (const mode of ['success', 'missing', 'abort', 'timeout']) test(`explorer ${
   const ctx = { command: { transform: async (edit: any) => { edit({ add: (value: any) => { explorerCommand = value } }); return { dispose: async () => {} } } }, tool: { transform: async (edit: any) => { edit({ add: (value: any) => tools.set(value.name, value) }); return { dispose: async () => {} } } },
     session: { create: async (input: any) => { children.push(input); return { id: 'explorer-child' } }, prompt: async (input: any) => { prompts.push(input) }, wait: async () => { if (mode !== 'success') await new Promise(() => {}) }, context: async () => [{ type: 'assistant', content: [{ type: 'text', text: 'old answer' }] }, { type: 'assistant', content: [{ type: 'text', text: 'x'.repeat(8100) }] }], get: async () => ({ tokens: { input: 10, output: 20, reasoning: 3, cache: { read: 4, write: 5 } } }), interrupt: async ({ sessionID }: any) => { interrupted.push(sessionID) } },
   } as unknown as Plugin.Context
-  await registerPlanner(ctx, { store, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: id => id === 'worker', pending: () => false, explorer: mode === 'missing' ? undefined : { providerID: 'test', id: 'explore' }, requestPlan: async () => record })
+  const switches: any[] = []
+  if (mode === 'neon') {
+    await store.write(record.id, record.revision, current => { current.plannerSession = { previousModel: { providerID: 'other', id: 'starting', variant: 'high' }, tokensAtStart: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } })
+    const get = ctx.session.get
+    t.mock.method(ctx.session, 'get', async (input: any) => ({ ...await get(input), outcome: switches.length ? 'succeeded' : 'failed' }) as any)
+    t.mock.method(ctx.session, 'wait', async () => {})
+    ;(ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
+  }
+  await registerPlanner(ctx, { store, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: id => id === 'worker', pending: () => false, explorer: mode === 'missing' ? undefined : { providerID: 'test', id: mode === 'neon' ? 'gemini-4-neon' : 'explore' }, requestPlan: async () => record })
   const invoke = (name: string, sessionID = 'parent') => tools.get(name).execute({ question: 'Investigate read-only' }, { sessionID, signal: controller.signal })
   await assert.rejects(invoke('relay_explore', 'worker'), /workers and probes/)
   const work = invoke('relay_explore')
   if (mode === 'missing') { await assert.rejects(work, /No explorer model configured/); assert.equal(children.length, 0); return }
   await tick()
-  assert.equal(children[0].parentID, 'parent'); assert.deepEqual(children[0].model, { providerID: 'test', id: 'explore' }); assert.equal(children[0].location.directory, '/project')
+  assert.equal(children[0].parentID, 'parent'); assert.deepEqual(children[0].model, { providerID: 'test', id: mode === 'neon' ? 'gemini-4-neon' : 'explore' }); assert.equal(children[0].location.directory, '/project')
   for (const name of ['edit', 'write', 'shell', 'subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', ...plannerTools, 'relay_report']) assert.ok(children[0].permissions.some((rule: any) => rule.action === name && rule.resource === '*' && rule.effect === 'deny'))
   assert.ok(children[0].permissions.some((rule: any) => rule.action === 'shell' && rule.resource === '*opencode*'))
   for (const name of plannerTools) await assert.rejects(invoke(name, 'explorer-child'), /including explorers/)
   await assert.rejects(explorerCommand.execute({ sessionID: 'explorer-child', prompt: { text: 'Must not create' } }), /workers and probes/)
   if (mode === 'abort') controller.abort()
   if (mode === 'timeout') t.mock.timers.tick(600000)
-  if (mode === 'success') {
+  if (mode === 'success' || mode === 'neon') {
     const result = await work; assert.equal(result.content.split('\n\nTokens:')[0].length, 8000); assert.match(result.content, /\(truncated\)/); assert.match(result.content, /Tokens: input 10, output 20, reasoning 3, cache read 4, cache write 5/); assert.match(prompts[0].text, /read-only/)
     assert.deepEqual(interrupted, [])
+    if (mode === 'neon') { assert.equal(prompts.length, 2); assert.deepEqual(switches, [{ sessionID: 'explorer-child', model: { providerID: 'other', id: 'starting', variant: 'high' } }]) }
   } else { await assert.rejects(work, mode === 'abort' ? /Explorer interrupted/ : /timed out after 10 minutes/); assert.deepEqual(interrupted, ['explorer-child']) }
 })
 for (const stage of ['prompt', 'wait', 'context', 'get']) test(`explorer ${stage} failure interrupts the child without leaking errors`, async t => {
@@ -145,11 +208,34 @@ async function harness(staleStart = false, plannerModel = false, restoreFailure 
     model: { list: async () => ({ data: [{ id: 'build', name: 'Build', providerID: 'test', status: 'active', capabilities: { tools: true, input: ['text', 'image'] }, limit: { context: 1000 }, variants: [] }] }) },
     session: { hook: async (name: string, fn: any) => { if (name === 'prompt') promptHook = fn; return { dispose: async () => { if (name === 'prompt') promptHook = undefined } } }, update: async (input: any) => { if (input.permissions) permissions.splice(0, permissions.length, ...input.permissions) }, get: async () => ({ projectID: 'project', location: { directory }, permissions: structuredClone(permissions), model: { providerID: 'test', id: 'original' }, tokens: { input: prompts.length * 10, output: prompts.length * 2, reasoning: 0, cache: { read: prompts.length * 3, write: 0 } } }), switchModel: async ({ model }: any) => { switches.push(model.id); if (restoreFailure && model.id === 'original') throw Error('restore failed') }, prompt: async (input: any) => { prompts.push(input) }, create: async (input: any) => { const id = `child-${created.length}`; created.push({ ...input, id }); return { id } }, wait: async () => new Promise(() => {}), interrupt: async () => {} },
   } as unknown as Plugin.Context
+  const hooks = new Map<string, any>()
+  const hook = ctx.session.hook
+  ;(ctx.session as any).hook = async (name: string, fn: any) => { hooks.set(name, fn); return hook(name as any, fn) }
   const dispose = await setup(ctx)
   const context = { error: (type: string, message: string) => ({ type, message }) }
   const store = createStore(storage, { directory, projectID: 'project' })
-  return { ctx, storage, commands, permissions, events, dispose, store, tools, prompts, created, switches, command: () => command, sendPrompt: async (text: string, sessionID = 'parent') => { const input = { sessionID, prompt: { text } }; await promptHook(input); return input.prompt.text }, call: (name: string, input: object) => handlers[name](input, context), invoke: (name: string, input = {}, sessionID = 'parent') => tools.get(name).execute(input, { sessionID }), allow: () => allow(), reject: () => reject({ _tag: 'Permission.DeclinedError' }) }
+  return { hooks, ctx, storage, commands, permissions, events, dispose, store, tools, prompts, created, switches, command: () => command, sendPrompt: async (text: string, sessionID = 'parent') => { const input = { sessionID, prompt: { text } }; await promptHook(input); return input.prompt.text }, call: (name: string, input: object) => handlers[name](input, context), invoke: (name: string, input = {}, sessionID = 'parent') => tools.get(name).execute(input, { sessionID }), allow: () => allow(), reject: () => reject({ _tag: 'Permission.DeclinedError' }) }
 }
+test('Neon planner retry falls back after failed execution without repeating plan tools', async t => {
+  const h = await harness()
+  const neon = { providerID: 'test', id: 'gemini-4-neon', variant: 'high' }
+  await h.storage.set('relay/config', { version: 1, roles: { planner: neon }, updatedAt: 'now' })
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Fallback test' } })
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), outcome: 'failed' }) as any)
+  t.mock.method(h.ctx.session, 'wait', async () => {})
+  const input: any = { sessionID: 'parent', model: neon, error: { type: 'refusal', message: 'refused' }, attempt: 1, decision: { retry: true, delay: 0 } }
+  await h.hooks.get('retry')(input)
+  for (let i = 0; i < 20 && h.prompts.length < 2; i++) await tick()
+  assert.deepEqual(input.decision, { retry: false })
+  assert.deepEqual(h.switches, ['gemini-4-neon', 'original'])
+  assert.match(h.prompts[1].text, /Preserve user decisions and existing tasks/)
+  assert.equal((await h.store.list())[0].tasks.length, 0)
+  await h.hooks.get('retry')(input)
+  await tick()
+  assert.equal(h.prompts.length, 2)
+  await h.dispose()
+})
 test('configure command facts and permission denial preserve storage; allow round-trips global JSON', async t => {
   const h = await harness()
   const list = h.ctx.model.list
@@ -621,9 +707,9 @@ test('plain-text /relay-signoff fails fast before eligibility and opens non-bloc
   h.allow(); await tick()
   assert.equal((await h.store.get(draft.id)).phase, 'completed')
 })
-test('all 23 GUI/TUI Relay commands are registered in command picker and parsed in plain-text hook', async () => {
+test('all 24 GUI/TUI Relay commands are registered in command picker and parsed in plain-text hook', async () => {
   const h = await harness()
-  assert.equal(relayCommands.length, 23)
+  assert.equal(relayCommands.length, 24)
   for (const def of relayCommands) {
     assert.ok(h.commands.has(def.name), `missing registered command /${def.name}`)
     assert.deepEqual(parsePlainRelayCommand(`/${def.name}`), { name: def.name, args: '' })
@@ -749,6 +835,8 @@ test('planner prompt includes small-task sizing, explicit non-goals, preflight g
   assert.match(plannerPrompt, /Never bundle an entire multi-feature milestone or phase into one task/)
   assert.match(plannerPrompt, /explicit non-goals and scope boundaries on heuristic, parser, or checker tasks/)
   assert.match(plannerPrompt, /preflight: true only on task-scoped read-only precondition\/invariant checks/)
+  assert.match(plannerPrompt, /set repo-relative cwd on the check instead of using --prefix or cd workarounds/)
+  assert.match(plannerPrompt, /Keep deferred scope: "final" checks limited to commands whose CLI flags are verified/)
   assert.match(plannerPrompt, /default saved Playwright screenshots strictly to the configured effective widths \(1280, 390\)/)
   assert.match(plannerPrompt, /Separate viewport assertions from saved screenshots/)
   assert.match(plannerPrompt, /max 40 PNGs \/ 50 MiB per check, 40 PNGs \/ 50 MiB combined per review/)
@@ -793,4 +881,73 @@ test('/relay-retry with hint, /relay-set-task-scope, and workerTimeoutMs config 
   assert.equal(record.tasks[0].status, 'running')
   assert.equal(record.tasks[0].fixCycles, 0)
   await assert.rejects(h.sendPrompt('/relay-set-task-scope 99 src/a.ts'), /Usage: \/relay-set-task-scope/)
+})
+test('/relay-edit-check, relay_plan_add cwd validation, command lint, and status Working directory output', async () => {
+  const h = await harness()
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Multi-package workspace' } })
+  // relay_plan_add rejects npm --prefix ... pack and traversal cwd with actionable messages
+  await assert.rejects(
+    h.invoke('relay_plan_add', {
+      tasks: [{ title: 'Build CLI' }],
+      checks: [{ name: 'Pack CLI', adapter: 'command', command: 'npm --prefix packages/cli pack --dry-run', policy: 'automated-required', scope: 'final' }],
+    }),
+    /npm --prefix \.\.\. pack.*cwd/,
+  )
+  await assert.rejects(
+    h.invoke('relay_plan_add', {
+      tasks: [{ title: 'Build CLI' }],
+      checks: [{ name: 'Pack CLI', adapter: 'command', command: 'npm pack --dry-run', cwd: '../escape', policy: 'automated-required' }],
+    }),
+    /Invalid check cwd.*traverse parent directories/,
+  )
+  // relay_plan_add accepts repo-relative cwd and /relay-status renders Working directory
+  await h.invoke('relay_plan_add', {
+    tasks: [{ title: 'Build CLI' }],
+    checks: [{ name: 'Pack CLI', adapter: 'command', command: 'npm pack --dry-run', cwd: 'packages/cli', policy: 'automated-required', scope: 'final' }],
+  })
+  assert.equal((await h.store.list())[0].checks[0].cwd, 'packages/cli')
+  const statusWithCwd = (await h.invoke('relay_status')).content
+  assert.match(statusWithCwd, /Working directory: packages\/cli/)
+
+  // /relay-edit-check edits fields in draft by index and clears cwd with empty value
+  assert.match(await h.sendPrompt('/relay-edit-check 1 | command=npm pack --dry-run ./packages/cli | cwd= | policy=manual-allowed'), /Relay command \/relay-edit-check succeeded\./)
+  let record = (await h.store.list())[0]
+  assert.equal(record.checks[0].command, 'npm pack --dry-run ./packages/cli')
+  assert.equal(record.checks[0].cwd, undefined)
+  assert.equal(record.checks[0].policy, 'manual-allowed')
+
+  // /relay-edit-check works in interrupted phase by check name and sets cwd
+  await h.commands.get('relay-approve').execute({ sessionID: 'parent', prompt: { text: '' } })
+  await tick(); h.allow(); await tick()
+  await h.commands.get('relay-start').execute({ sessionID: 'parent', prompt: { text: '' } })
+  record = (await h.store.list())[0]
+  record = await h.store.write(record.id, record.revision, next => {
+    next.phase = 'interrupted'
+    next.interruptReason = 'check cwd not found: packages/old'
+  })
+  assert.match(await h.sendPrompt('/relay-edit-check Pack CLI | cwd=packages/cli | command=npm pack --dry-run'), /Relay command \/relay-edit-check succeeded\./)
+  record = (await h.store.list())[0]
+  assert.equal(record.phase, 'draft')
+  assert.equal(record.checks[0].cwd, 'packages/cli')
+  assert.equal(record.checks[0].command, 'npm pack --dry-run')
+
+  // /relay-edit-check rejects npm --prefix ... pack and unknown fields cleanly
+  await assert.rejects(h.sendPrompt('/relay-edit-check 1 | command=npm --prefix packages/cli pack'), /npm --prefix \.\.\. pack/)
+  await assert.rejects(h.sendPrompt('/relay-edit-check 1 | bogus=123'), /Unknown check field "bogus"/)
+  await assert.rejects(h.sendPrompt('/relay-edit-check 99 | cwd=packages/cli'), /Usage: \/relay-edit-check/)
+})
+for (const brainstormFirst of [true, false]) test(`planner prompt enforces co-located tests and rendered-UI-only Playwright screenshots (brainstormFirst=${brainstormFirst})`, async () => {
+  const h = await harness()
+  await h.storage.set('relay/config', { version: 1, brainstormFirst, updatedAt: 'now' })
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Add extension warning dialog and helper logic' } })
+  const text = h.prompts[0].text as string
+  assert.equal(text.includes('PHASE 1: BRAINSTORM FIRST'), brainstormFirst)
+  assert.doesNotMatch(text, /-> integration\/tests/)
+  assert.match(text, /-> cross-task integration\/e2e suite/)
+  assert.match(text, /Co-locate unit and regression tests with behavior-change tasks and include matching test paths \(such as tests\/\*\* or test\/\*\*\) in allowedPaths/)
+  assert.match(text, /instead of splitting regression tests into a later task while locking out test edits on the behavior task/)
+  assert.match(text, /reserve separate later test tasks only for cross-task integration\/e2e suites after behavior tasks include their own unit tests/)
+  assert.match(text, /Playwright screenshots apply only when a task modifies rendered browser\/webview HTML, CSS, or DOM markup/)
+  assert.match(text, /never for native host API calls like VS Code vscode\.window\.showWarningMessage\/showErrorMessage\/showQuickPick, CLI prompts, or backend\/logic edits, even inside mixed files like extension\.js/)
+  assert.match(text, /explicitly note in task descriptions when no rendered web UI changed so reviewers do not require screenshots/)
 })

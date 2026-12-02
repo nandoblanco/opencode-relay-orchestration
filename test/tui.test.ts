@@ -121,7 +121,7 @@ test('TUI app slot registers global palette/slash commands once and disposes slo
   layers[1].commands.find((command: any) => command.id === 'relay-close').run()
   assert.equal(layers[0].enabled(), false); assert.equal(layers[0].commands[0].run(), false)
   assert.equal(disposed.pop(), 'panel-close')
-   const names = ['relay-validate-config', 'relay-probe-image', 'relay-status', 'relay-audit', 'relay-export', 'relay-add-check', 'relay-remove-check', 'relay-manual-verify', 'relay-close', 'relay-withdraw', 'relay-new', 'relay-add-task', 'relay-approve', 'relay-signoff', 'relay-start', 'relay-interrupt', 'relay-resume', 'relay-complete', 'relay-cancel', 'relay-retry', 'relay-set-task-scope', 'relay-assign-task']
+   const names = ['relay-validate-config', 'relay-probe-image', 'relay-status', 'relay-audit', 'relay-export', 'relay-add-check', 'relay-edit-check', 'relay-remove-check', 'relay-manual-verify', 'relay-close', 'relay-withdraw', 'relay-new', 'relay-add-task', 'relay-approve', 'relay-signoff', 'relay-start', 'relay-interrupt', 'relay-resume', 'relay-complete', 'relay-cancel', 'relay-retry', 'relay-set-task-scope', 'relay-assign-task']
   assert.deepEqual(layers[1].commands.map((command: any) => command.id), names)
   for (const command of layers[1].commands) {
     assert.equal(command.palette, true); assert.equal(command.slash.name, command.id)
@@ -319,5 +319,23 @@ test('TUI relay-retry cancels when hint prompt is dismissed and relay-set-task-s
     prompts.push('2', 'src/app.ts, src/utils.ts')
     await runCmd('relay-set-task-scope')
     assert.deepEqual(mutations[1], { type: 'updateTaskScope', taskID: 't2', allowedPaths: ['src/app.ts', 'src/utils.ts'] })
+  } finally { await dispose?.() }
+})
+test('TUI renders check cwd and runs relay-edit-check updateCheck mutation', async () => {
+  const base = await createStore(memoryStorage(), { directory: '/project', projectID: 'project' }).create('Cwd Plan', 'session')
+  const record = { ...base, phase: 'interrupted' as const, checks: [{ id: 'c1', name: 'Pack CLI', adapter: 'command' as const, command: 'npm pack --dry-run', cwd: 'packages/cli', policy: 'automated-required' as const }] }
+  const slots: any[] = []; const layers: any[] = []; const mutations: any[] = []; const prompts: Array<string | undefined> = []
+  const api = { validateConfig: async () => ({ roles: [], errors: [], limits: { maxRunningTasks: 1, maxFixCycles: 2, workerTimeoutMs: 1800000 }, reviewMode: 'pragmatic', enableProbe: false }), listRecords: async () => [record], getSnapshot: async () => record, listRuns: async () => [], listEvidence: async () => [], mutate: async (input: any) => { mutations.push(input.op); return record }, events: { on: () => () => {} } }
+  const ctx = { location: { directory: '/project' }, client: { rpc: () => api }, data: { on: () => () => {} }, keymap: { layer: (factory: any) => { layers.push(factory()) } }, ui: { slot: (claim: any) => { slots.push(claim); return () => {} }, router: { current: () => ({ type: 'session', sessionID: 'session' }) }, panel: { open: () => true, current: () => ({ name: 'opencode-relay-orchestration:status' }) }, dialog: { prompt: async () => prompts.shift() }, toast: { show: () => {} } } } as unknown as Plugin.Context
+  const dispose = await plugin.setup(ctx)
+  try {
+    slots.find(slot => slot.append === 'app').render()
+    const node = slots.find(slot => slot.append === 'session.panel').render({ name: 'opencode-relay-orchestration:status', sessionID: 'session', focused: true })
+    const runCmd = (id: string) => layers.flatMap(layer => layer.commands).find((c: any) => c.id === id).run()
+    await runCmd('relay-status')
+    assert.match(node.content, /cwd: packages\/cli/)
+    prompts.push('1', 'cwd=packages/core | command=npm test')
+    await runCmd('relay-edit-check')
+    assert.deepEqual(mutations[0], { type: 'updateCheck', checkID: 'c1', patch: { cwd: 'packages/core', command: 'npm test' } })
   } finally { await dispose?.() }
 })

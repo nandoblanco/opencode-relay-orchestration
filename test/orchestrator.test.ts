@@ -83,8 +83,32 @@ async function harness(options: object = {}, storage = memoryStorage(), adapter 
     const list = kind.startsWith('execute.') ? toolHooks.get(kind) : sessionHooks.get(kind)
     for (const fn of list ?? []) fn({ sessionID })
   }
-  return { store, storage, call, plan, mutate, report, finish, activity, created, prompts, synthetics, interrupts, assertions, events, tokens, dispose, evaluate: (event: any) => evaluateHook(event), hold: () => { hold = true }, allow: () => allow(), deny: () => { deny = true }, failPrompt: () => { promptFailure = true }, failSynthetic: () => { syntheticFailure = true }, hangInterrupt: () => { hangingInterrupt = true }, hangGet: () => { hangingGet = true }, workerGets: () => workerGets }
+  return { ctx, store, storage, call, plan, mutate, report, finish, activity, created, prompts, synthetics, interrupts, assertions, events, tokens, dispose, evaluate: (event: any) => evaluateHook(event), hold: () => { hold = true }, allow: () => allow(), deny: () => { deny = true }, failPrompt: () => { promptFailure = true }, failSynthetic: () => { syntheticFailure = true }, hangInterrupt: () => { hangingInterrupt = true }, hangGet: () => { hangingGet = true }, workerGets: () => workerGets }
 }
+
+test('Neon failed outcome falls back before the missing-report nudge and records the actual model', async t => {
+  const neon = { providerID: 'test', id: 'gemini-4-neon', variant: 'high' }
+  const starting = { providerID: 'other', id: 'starting', variant: 'medium' }
+  const h = await harness({ roles: { builder: neon, reviewer: { providerID: 'test', id: 'review' } } })
+  const switches: any[] = []
+  ;(h.ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
+  t.mock.method(h.ctx.model, 'list', async () => ({ data: [{ ...starting, enabled: true, capabilities: { tools: true, input: ['text', 'image'] }, variants: [{ id: 'medium' }] }] }) as any)
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), outcome: switches.length ? 'succeeded' : 'failed' }) as any)
+  const record = await h.plan()
+  await h.store.write(record.id, record.revision, current => { current.plannerSession = { previousModel: starting, tokensAtStart: h.tokens } })
+  await h.mutate(record.id, { type: 'start' })
+  await h.finish(0)
+  await until(async () => h.prompts.length === 2)
+  assert.deepEqual(switches, [{ sessionID: h.created[0].id, model: starting }])
+  assert.match(h.prompts[1].text, /previous model failed/)
+  assert.doesNotMatch(h.prompts[1].text, /You finished without calling/)
+  await h.finish(0, done)
+  await until(async () => h.created.length === 2)
+  assert.deepEqual((await h.store.listRuns(record.id))[0].model, starting)
+  await h.finish(1, approve)
+  await h.dispose()
+})
 
 const requiredCheck: Check = { id: 'check', name: 'Browser', adapter: 'playwright', command: 'npm test', policy: 'automated-required' }
 test('builder includes earlier failed attempts and reviewer reads effective widths at launch', async () => {
@@ -984,6 +1008,7 @@ test('parent session is notified on escalate, preflight failure, verification un
   assert.match(hPre.synthetics[0].text, /Details: Dirty tree/)
   assert.match(hPre.synthetics[0].text, /Preflight check failed before build: Clean check \(exit 2\)\./)
   assert.match(hPre.synthetics[0].text, /Reason: preflight failed: Clean check \(exit 2\)/)
+  assert.match(hPre.synthetics[0].text, /\/relay-edit-check <check#> \| <field=value>/)
   await hPre.dispose()
 
   // 3. Verification unavailable notification
@@ -1000,6 +1025,7 @@ test('parent session is notified on escalate, preflight failure, verification un
   assert.match(hUnavail.synthetics[0].text, /Task #1: Task 1/)
   assert.match(hUnavail.synthetics[0].text, /Verification unavailable: Browser\./)
   assert.match(hUnavail.synthetics[0].text, /Reason: verification unavailable: Browser/)
+  assert.match(hUnavail.synthetics[0].text, /\/relay-edit-check 1 \| <field=value>/)
   await hUnavail.dispose()
 
   // 4. Completion notifications: all tasks ready for sign-off + completed on signOff (deduped across finally refresh)
@@ -1213,4 +1239,87 @@ test('hardening: failedChecks include reason/exitCode, .relay ignored in manifes
   assert.match(sFailed.interruptReason ?? '', /401 Unauthorized/)
   assert.match(sFailed.interruptReason ?? '', /\[redacted\]/)
   await disposeScrub()
+})
+
+test('reviewer prompt hardens allowedPaths blocking rule, injects sanitized pending tasks (present, >10 capped, omitted), and narrows Playwright screenshot scope to rendered web UI', async () => {
+  // 1. Present pending tasks (filtering completed/current/blocked, sanitizing + truncating to 140 chars, including allowedPaths) + allowedPaths rule + narrowed screenshot rule
+  const h1 = await harness()
+  let r1 = await h1.call('createRecord', { title: 'Reviewer Hardening', sessionID: 'parent' })
+  r1 = await h1.call('mutate', { recordID: r1.id, expectedRevision: r1.revision, op: { type: 'addTask', title: 'Completed setup' } })
+  r1 = await h1.call('mutate', { recordID: r1.id, expectedRevision: r1.revision, op: { type: 'addTask', title: 'Update warning dialog in extension.js (no rendered web UI changed)', allowedPaths: ['src/extension.js'] } })
+  const noisyTitle = `Add\nintegration\u202etests\t${'x'.repeat(160)}`
+  r1 = await h1.call('mutate', { recordID: r1.id, expectedRevision: r1.revision, op: { type: 'addTask', title: noisyTitle, allowedPaths: ['test/integration.test.ts', 'src/helper.ts'] } })
+  r1 = await h1.call('mutate', { recordID: r1.id, expectedRevision: r1.revision, op: { type: 'addTask', title: 'Blocked side task' } })
+  r1 = await h1.call('mutate', { recordID: r1.id, expectedRevision: r1.revision, op: { type: 'addTask', title: 'Update release docs' } })
+  await h1.call('requestApproval', { recordID: r1.id, expectedRevision: r1.revision, kind: 'plan' })
+  await until(async () => (await h1.store.get(r1.id)).phase === 'approved')
+  const preStart = await h1.store.get(r1.id)
+  await h1.store.write(r1.id, preStart.revision, next => {
+    next.tasks[0].status = 'completed'
+  })
+  await h1.mutate(r1.id, { type: 'start' })
+  await until(async () => h1.created.length === 1)
+  assert.doesNotMatch(h1.prompts[0].text, /Remaining pending plan tasks:/)
+  // Mark task #4 blocked after start (start auto-unblocks pre-existing blocked tasks)
+  const running1 = await h1.store.get(r1.id)
+  await h1.store.write(r1.id, running1.revision, next => {
+    next.tasks[3].status = 'blocked'
+  })
+
+  await h1.finish(0, done)
+  await until(async () => h1.created.length === 2)
+  const review1 = h1.prompts[1].text as string
+  // allowedPaths rule preserves existing prefix and forbids blocking edits outside allowedPaths
+  assert.match(review1, /Task file scope: src\/extension\.js\. Flag any file modified outside these paths as a major finding\./)
+  assert.match(review1, /Builder edits outside allowedPaths are blocked, so NEVER issue a blocking \(major\) finding requiring edits outside allowedPaths\./)
+  // Pending tasks section includes only pending non-current tasks with 1-based task #, sanitized 140-char title, and allowedPaths when set
+  assert.match(review1, /Remaining pending plan tasks:\n/)
+  const expectedTruncated = `Add integration tests ${'x'.repeat(115)}...`
+  assert.equal(Array.from(expectedTruncated).length, 140)
+  assert.ok(review1.includes(`- #3: ${expectedTruncated} (allowedPaths: test/integration.test.ts, src/helper.ts)`))
+  assert.ok(review1.includes('- #5: Update release docs\n'))
+  assert.doesNotMatch(review1, /- #1:/)
+  assert.doesNotMatch(review1, /- #2:/)
+  assert.doesNotMatch(review1, /- #4:/)
+  assert.doesNotMatch(review1, /\u202e/)
+  assert.match(review1, /Do NOT issue blocking \(major\) findings that duplicate tests or follow-up work already scheduled in a downstream pending task\./)
+  // Narrowed Playwright screenshot rule: rendered browser/webview HTML/CSS/DOM ONLY, excluding native host APIs and tasks noting no rendered web UI changed
+  assert.match(review1, /For rendered browser\/webview UI changes ONLY \(tasks that actually modify rendered browser\/webview HTML, CSS, or DOM markup\), the effective screenshot widths are 1280, 390\./)
+  assert.match(review1, /Enforce coverage of these widths across the attached screenshots\./)
+  assert.match(review1, /Raise a major finding when an affected width has no attached screenshot\./)
+  assert.match(review1, /Do NOT require Playwright screenshots for native host APIs \(such as VS Code vscode\.window\.showWarningMessage\/showErrorMessage\/showQuickPick or CLI prompts, even inside mixed files like extension\.js\) or tasks noting no rendered web UI changed\./)
+  await h1.mutate(r1.id, { type: 'cancel' })
+  await h1.dispose()
+
+  // 2. More than 10 pending tasks are capped at 10 with "(+N more)"
+  const h2 = await harness()
+  const r2 = await h2.plan(13)
+  await h2.mutate(r2.id, { type: 'start' })
+  await until(async () => h2.created.length === 1)
+  await h2.finish(0, done)
+  await until(async () => h2.created.length === 2)
+  const review2 = h2.prompts[1].text as string
+  assert.match(review2, /Remaining pending plan tasks:\n/)
+  assert.ok(review2.includes('- #2: Task 2'))
+  assert.ok(review2.includes('- #11: Task 11'))
+  assert.ok(!review2.includes('- #12: Task 12'))
+  assert.ok(!review2.includes('- #13: Task 13'))
+  assert.ok(review2.includes('\n(+2 more)\n'))
+  await h2.mutate(r2.id, { type: 'cancel' })
+  await h2.dispose()
+
+  // 3. Omitted when no other pending tasks exist (single task or remaining tasks completed/blocked)
+  const h3 = await harness()
+  const r3 = await h3.plan(2)
+  const cur3 = await h3.store.get(r3.id)
+  await h3.store.write(r3.id, cur3.revision, next => { next.tasks[1].status = 'completed' })
+  await h3.mutate(r3.id, { type: 'start' })
+  await until(async () => h3.created.length === 1)
+  await h3.finish(0, done)
+  await until(async () => h3.created.length === 2)
+  const review3 = h3.prompts[1].text as string
+  assert.doesNotMatch(review3, /Remaining pending plan tasks:/)
+  assert.doesNotMatch(review3, /downstream pending task/)
+  await h3.mutate(r3.id, { type: 'cancel' })
+  await h3.dispose()
 })

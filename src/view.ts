@@ -1,4 +1,4 @@
-import type { RecordInfo, RunInfo, Check, Evidence } from './model.ts'
+import type { RecordInfo, RunInfo, Check, CheckPatch, Evidence } from './model.ts'
 import { statuses, phaseActions, checkScope, isFinalTask, isApproved } from './model.ts'
 export function approvalMessage(record?: RecordInfo) {
   const result = record?.approvalResult
@@ -19,8 +19,7 @@ export function failureMessage(failure: unknown) {
   const rpc = failure as { type: string; message: string; data?: { currentRevision: number } }
   const code = failure instanceof Error ? failure.message : typeof failure === 'string' ? failure : rpc?.type
   const detail = failure instanceof Error ? failure.message : rpc?.message
-  if (rpc?.type === 'invalid_op' && typeof detail === 'string' && /^Check "[^\r\n]*" contains unsupported characters or settings; remove and re-add it\.$/.test(detail)) return detail
-  if (rpc?.type === 'invalid_op' && detail === 'Could not write report file.') return detail
+  if (rpc?.type === 'invalid_op' && typeof detail === 'string' && !/[\r\n]/.test(detail) && (/^Check ".*" contains unsupported characters or settings; remove and re-add it\.$/.test(detail) || /^(?:Invalid check cwd|Check command uses |Invalid check name:|Could not write report file\.)/.test(detail))) return detail
   if (code === 'approval_required') return 'Approve the current plan before starting or resuming work.'
   if (code === 'approval_withdrawn') return 'Approval request withdrawn'
   if (code === 'verification_incomplete') return 'Verification is incomplete. Run the current checks and independent review before sign-off.'
@@ -125,7 +124,44 @@ export function renderStatus(record?: RecordInfo, runs: RunInfo[] = [], evidence
     const shown = summary.length > 157 ? summary.slice(0, 157).join('').replace(/[.\s]+$/, '') + '...' : summary.join('')
     return `${task.label}: ${task.title}\n  ${task.stage}${task.attempt ? `, attempt ${task.attempt}` : ''}${task.owner ? `, owner ${task.owner.role}` : ''}${task.scope ? `\n  ${task.scope}` : ''}${shown ? `\n  ${shown}` : ''}${task.findings ? `\n  ${task.findings}` : ''}${task.checks ? `\n  ${task.checks}` : ''}`
   }), ...(view.tasks.length > 12 ? [`(+${view.tasks.length - 12} more tasks)`] : [])].join('\n')
-  const verification = record?.checks.length ? ['Verification', ...record.checks.slice(0, 12).flatMap(check => [checkView(check).label, `  Command: ${check.command}`, ...(check.policy === 'not-applicable' ? [] : record.tasks.slice(0, 12).map(task => { const latest = evidence.findLast(item => item.taskID === task.id && item.checkID === check.id); const item = evidenceView(check, latest, runs, checkScope(check) === 'final' && !isFinalTask(record, task.id)); return `  ${evidenceTitle(task.title)}: ${item.label}${item.screenshots ? `; ${item.screenshots}` : ''}` }))]), ...(record.checks.length > 12 ? [`(+${record.checks.length - 12} more checks)`] : [])].join('\n') : ''
+  const verification = record?.checks.length ? ['Verification', ...record.checks.slice(0, 12).flatMap(check => [checkView(check).label, `  Command: ${check.command}`, ...(check.cwd ? [`  Working directory: ${check.cwd}`] : []), ...(check.policy === 'not-applicable' ? [] : record.tasks.slice(0, 12).map(task => { const latest = evidence.findLast(item => item.taskID === task.id && item.checkID === check.id); const item = evidenceView(check, latest, runs, checkScope(check) === 'final' && !isFinalTask(record, task.id)); return `  ${evidenceTitle(task.title)}: ${item.label}${item.screenshots ? `; ${item.screenshots}` : ''}` }))]), ...(record.checks.length > 12 ? [`(+${record.checks.length - 12} more checks)`] : [])].join('\n') : ''
   const actionList = [...view.actions.map(action => `relay-${action === 'complete' ? 'signoff' : action}`), ...(view.canRetry ? ['relay-retry'] : [])]
   return [[view.title, view.revision, view.location, view.phase, view.reason, view.tokens, view.plannerTokens].filter(Boolean).join('\n'), tasks, ...(verification ? [verification] : []), ...(view.approvals.length ? [['Approvals', ...view.approvals].join('\n')] : []), ...(actionList.length ? [`Actions:\n${actionList.join('\n')}`] : [])].join('\n\n')
+}
+export function parseCheckEditPatch(segments: string[]): { ok: true; patch: CheckPatch } | { ok: false; message: string } {
+  const patch: CheckPatch = {}
+  for (const segment of segments) {
+    const trimmed = segment.trim()
+    const eq = trimmed.indexOf('=')
+    if (!trimmed || eq <= 0) return { ok: false, message: 'Each update must use field=value (supported fields: name, command, cwd, adapter, policy, scope, preflight, reason).' }
+    const field = trimmed.slice(0, eq).trim().toLowerCase()
+    const value = trimmed.slice(eq + 1).trim()
+    if (field === 'name') {
+      if (!value) return { ok: false, message: 'Check name cannot be empty.' }
+      patch.name = value
+    } else if (field === 'command') {
+      if (!value) return { ok: false, message: 'Check command cannot be empty.' }
+      patch.command = value
+    } else if (field === 'cwd') {
+      patch.cwd = !value || value.toLowerCase() === 'null' ? null : value
+    } else if (field === 'adapter') {
+      if (value !== 'command' && value !== 'playwright') return { ok: false, message: 'Adapter must be "command" or "playwright".' }
+      patch.adapter = value
+    } else if (field === 'policy') {
+      if (value !== 'automated-required' && value !== 'manual-allowed' && value !== 'not-applicable') return { ok: false, message: 'Policy must be "automated-required", "manual-allowed", or "not-applicable".' }
+      patch.policy = value
+    } else if (field === 'scope') {
+      if (value !== 'task' && value !== 'final') return { ok: false, message: 'Scope must be "task" or "final".' }
+      patch.scope = value
+    } else if (field === 'preflight') {
+      if (value !== 'true' && value !== 'false') return { ok: false, message: 'Preflight must be "true" or "false".' }
+      patch.preflight = value === 'true'
+    } else if (field === 'reason') {
+      patch.reason = !value || value.toLowerCase() === 'null' ? null : value
+    } else {
+      return { ok: false, message: `Unknown check field "${field}". Supported fields: name, command, cwd, adapter, policy, scope, preflight, reason.` }
+    }
+  }
+  if (!Object.keys(patch).length) return { ok: false, message: 'Provide at least one field=value update.' }
+  return { ok: true, patch }
 }

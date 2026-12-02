@@ -518,6 +518,13 @@
   border: 1px solid var(--relay-border);
 }
 
+.relay-check-form {
+  padding: 0.625rem;
+  border-radius: 0.375rem;
+  border: 1px dashed var(--relay-border-strong);
+  background: var(--relay-bg);
+}
+
 .relay-evidence {
   display: flex;
   flex-direction: column;

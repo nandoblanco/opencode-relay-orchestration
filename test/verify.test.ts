@@ -192,3 +192,50 @@ test('preflight resolves Playwright via junction/ancestor stat, external script 
     assert.equal(viaJunction.checks[0].available, true)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+test('runCheck resolves repo-relative cwd, resolves screenshotDir inside cwd, rejects traversal, and fails clearly when cwd is missing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'relay-verify-cwd-'))
+  try {
+    const pkgDir = join(root, 'packages', 'web')
+    await mkdir(pkgDir, { recursive: true })
+    await writeFile(join(pkgDir, 'marker.txt'), 'ok')
+    const passed = await runCheck(root, {
+      ...check,
+      cwd: 'packages/web',
+      command: `node -e "const fs=require('node:fs');console.log(process.cwd());if(!fs.existsSync('marker.txt'))process.exit(2)"`,
+    })
+    assert.equal(passed.result, 'passed')
+    assert.ok(passed.output?.toLowerCase().includes(pkgDir.toLowerCase()))
+
+    // Playwright relative screenshotDir resolves against resolved check.cwd
+    const shotsScript = `node -e "const fs=require('node:fs');fs.mkdirSync('shots',{recursive:true});fs.writeFileSync('shots/page.png',Buffer.from([137,80,78,71,13,10,26,10,1]))"`
+    const pwRes = await runCheck(root, {
+      ...check,
+      adapter: 'playwright',
+      cwd: 'packages/web',
+      screenshotDir: 'shots',
+      command: shotsScript,
+    })
+    assert.equal(pwRes.result, 'passed')
+    assert.equal(pwRes.screenshots.length, 1)
+    assert.equal(pwRes.screenshots[0].path, join(pkgDir, 'shots', 'page.png'))
+
+    // Missing cwd at runtime fails clearly with dedicated reason
+    const missing = await runCheck(root, { ...check, cwd: 'packages/does-not-exist', command: 'node -e "process.exit(0)"' })
+    assert.equal(missing.result, 'failed')
+    assert.equal(missing.reason, 'check cwd not found: packages/does-not-exist')
+
+    // Traversal and absolute paths are rejected cleanly
+    const traversal = await runCheck(root, { ...check, cwd: '../escape', command: 'node -e "process.exit(0)"' })
+    assert.equal(traversal.result, 'failed')
+    assert.match(traversal.reason ?? '', /^invalid check cwd:/)
+
+    const abs = await runCheck(root, { ...check, cwd: root, command: 'node -e "process.exit(0)"' })
+    assert.equal(abs.result, 'failed')
+    assert.match(abs.reason ?? '', /^invalid check cwd:/)
+
+    // preflight rejects invalid cwd
+    const badPreflight = await preflight(root, [{ ...check, cwd: '../escape' }])
+    assert.equal(badPreflight.checks[0].available, false)
+    assert.match(badPreflight.checks[0].reason ?? '', /^invalid check cwd:/)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

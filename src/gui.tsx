@@ -1,7 +1,7 @@
 import { Plugin, Panel, Command, Style, type Context as PluginContext } from '@opencode/plugin/gui'
 import { createEffect, createSignal, createMemo, onCleanup, untrack, For, Show } from 'solid-js'
 import { RelayRpc, type RelayApi } from './rpc.ts'
-import { isFinalTask, checkScope, type RecordInfo, type Status, type Op, type Owner, type RunInfo, type Check, type Evidence } from './model.ts'
+import { isFinalTask, checkScope, type RecordInfo, type Status, type Op, type Owner, type RunInfo, type Check, type CheckPatch, type Evidence } from './model.ts'
 import { recordView, visibleError, approvalMessage, pendingMessage, signOffMessage, signOffError } from './view.ts'
 import css from './gui.css?inline'
 import { formatTimeout, type ConfigReport, type RoleCheck } from './config.ts'
@@ -28,6 +28,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
   const [evidence, setEvidence] = createSignal<Evidence[]>([])
   const [checkName, setCheckName] = createSignal('')
   const [checkCommand, setCheckCommand] = createSignal('')
+  const [checkCwd, setCheckCwd] = createSignal('')
   const [checkAdapter, setCheckAdapter] = createSignal<Check['adapter']>('command')
   const [checkPolicy, setCheckPolicy] = createSignal<Check['policy']>('automated-required')
   const [checkScopeValue, setCheckScopeValue] = createSignal<'task' | 'final'>('task')
@@ -306,37 +307,102 @@ export function RelayPanel(props: { ctx: PluginContext }) {
           <Show when={record()!.checks.length}><span class="relay-count">{record()!.checks.length}</span></Show>
         </div>
         <Show when={record()!.checks.length} fallback={<p class="relay-meta">No verification checks.</p>}>
-          <ul><For each={record()!.checks}>{check => <li class="relay-check-card">
-            <div class="relay-check-head">
-              <p class="relay-check-name"><strong>{check.name}</strong></p>
-              <p class="relay-chip">{check.policy === 'not-applicable' ? checkView(check).label : `Policy: ${check.policy}${checkScope(check) === 'final' ? ' · Final gate' : ''}`}</p>
-            </div>
-            <p class="relay-code">{check.adapter}: {check.command}</p>
-            <Show when={record()!.phase === 'draft' || record()!.phase === 'interrupted'}><div class="relay-actions"><button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={() => mutate({ type: 'removeCheck', checkID: check.id })}>Remove {check.name}</button></div></Show>
-            <For each={check.policy === 'not-applicable' ? [] : record()!.tasks}>{task => {
-              const latest = () => evidence().findLast(item => item.taskID === task.id && item.checkID === check.id)
-              const item = () => evidenceView(check, latest(), runs(), checkScope(check) === 'final' && !isFinalTask(record()!, task.id))
-              const [note, setNote] = createSignal('')
-              return <div class="relay-evidence" data-state={evidenceState(item().label, item().manual)} classList={{ 'relay-evidence-manual': item().manual }}>
-                <p title={task.title}>{evidenceTitle(task.title)}: {item().label}</p>
-                <Show when={item().screenshots}><p class="relay-meta">{item().screenshots}</p></Show>
-                <Show when={canRecordManual(record()!, task.id, check, evidence(), runs())}><form onSubmit={async event => { event.preventDefault(); const current = record()!; if (note().trim() && await run((api, options, sessionID) => api.recordManual({ id: current.id, revision: current.revision, taskID: task.id, checkID: check.id, note: note().trim(), sessionID }, options))) setNote('') }}><label>Manual verification note<input maxLength={1000} required value={note()} onInput={event => setNote(event.currentTarget.value)} /></label><button disabled={busy() || !note().trim()}>Record manual verification</button></form></Show>
+          <ul><For each={record()!.checks}>{check => {
+            const [editing, setEditing] = createSignal(false)
+            const [editName, setEditName] = createSignal('')
+            const [editCommand, setEditCommand] = createSignal('')
+            const [editCwd, setEditCwd] = createSignal('')
+            const [editAdapter, setEditAdapter] = createSignal<Check['adapter']>('command')
+            const [editPolicy, setEditPolicy] = createSignal<Check['policy']>('automated-required')
+            const [editScope, setEditScope] = createSignal<'task' | 'final'>('task')
+            const [editReason, setEditReason] = createSignal('')
+            const openEdit = () => {
+              if (!editing()) {
+                setEditName(check.name)
+                setEditCommand(check.command)
+                setEditCwd(check.cwd ?? '')
+                setEditAdapter(check.adapter)
+                setEditPolicy(check.policy)
+                setEditScope(checkScope(check))
+                setEditReason(check.reason ?? '')
+              }
+              setEditing(prev => !prev)
+            }
+            const canEditCheck = () => record()!.phase === 'draft' || record()!.phase === 'interrupted'
+            return <li class="relay-check-card">
+              <div class="relay-check-head">
+                <p class="relay-check-name"><strong>{check.name}</strong></p>
+                <p class="relay-chip">{check.policy === 'not-applicable' ? checkView(check).label : `Policy: ${check.policy}${checkScope(check) === 'final' ? ' · Final gate' : ''}`}</p>
               </div>
-            }}</For>
-          </li>}</For></ul>
+              <p class="relay-code">{check.adapter}: {check.command}</p>
+              <Show when={check.cwd}><p class="relay-chip relay-mono relay-scope">cwd: {check.cwd}</p></Show>
+              <Show when={canEditCheck()}><div class="relay-actions">
+                <button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={openEdit}>{editing() ? 'Close edit' : `Edit ${check.name}`}</button>
+                <button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={() => mutate({ type: 'removeCheck', checkID: check.id })}>Remove {check.name}</button>
+              </div></Show>
+              <Show when={editing() && canEditCheck()}><form class="relay-check-form" onSubmit={async event => {
+                event.preventDefault()
+                const patch: CheckPatch = {}
+                const nextName = editName().trim()
+                const nextCommand = editCommand().trim()
+                const nextCwd = editCwd().trim()
+                const nextReason = editReason().trim()
+                if (nextName !== check.name) patch.name = nextName
+                if (nextCommand !== check.command) patch.command = nextCommand
+                if (nextCwd !== (check.cwd ?? '')) patch.cwd = nextCwd || null
+                if (editAdapter() !== check.adapter) patch.adapter = editAdapter()
+                if (editPolicy() !== check.policy) patch.policy = editPolicy()
+                if (editScope() !== checkScope(check)) {
+                  patch.scope = editScope()
+                  if (editScope() === 'final' && check.preflight) patch.preflight = false
+                }
+                if (editPolicy() === 'not-applicable') {
+                  if (nextReason !== (check.reason ?? '')) patch.reason = nextReason || null
+                } else if (check.reason) {
+                  patch.reason = null
+                }
+                if (!Object.keys(patch).length) { setEditing(false); return }
+                if (!busy() && await mutate({ type: 'updateCheck', checkID: check.id, patch })) setEditing(false)
+              }}>
+                <div class="relay-form-grid">
+                  <label>Check name<input maxLength={120} required value={editName()} onInput={event => setEditName(event.currentTarget.value)} /></label>
+                  <label>Check command<input maxLength={160} required value={editCommand()} onInput={event => setEditCommand(event.currentTarget.value)} /></label>
+                </div>
+                <label>Working directory (blank for repo root)<input maxLength={200} placeholder="packages/web" value={editCwd()} onInput={event => setEditCwd(event.currentTarget.value)} /></label>
+                <div class="relay-form-grid">
+                  <label>Adapter<select value={editAdapter()} onChange={event => setEditAdapter(event.currentTarget.value as Check['adapter'])}><option value="command">Command</option><option value="playwright">Playwright</option></select></label>
+                  <label>Verification policy<select value={editPolicy()} onChange={event => setEditPolicy(event.currentTarget.value as Check['policy'])}><option value="automated-required">Automated required</option><option value="manual-allowed">Manual allowed</option><option value="not-applicable">Not applicable</option></select></label>
+                  <label>Check scope<select value={editScope()} onChange={event => setEditScope(event.currentTarget.value as 'task' | 'final')}><option value="task">Each task</option><option value="final">Final gate</option></select></label>
+                </div>
+                <Show when={editPolicy() === 'not-applicable'}><label>Not applicable reason<input maxLength={500} required value={editReason()} onInput={event => setEditReason(event.currentTarget.value)} /></label></Show>
+                <div class="relay-actions"><button type="submit" class="relay-btn-sm" disabled={busy()}>Save check</button><button type="button" class="relay-btn-sm relay-btn-subtle" disabled={busy()} onClick={() => setEditing(false)}>Cancel</button></div>
+              </form></Show>
+              <For each={check.policy === 'not-applicable' ? [] : record()!.tasks}>{task => {
+                const latest = () => evidence().findLast(item => item.taskID === task.id && item.checkID === check.id)
+                const item = () => evidenceView(check, latest(), runs(), checkScope(check) === 'final' && !isFinalTask(record()!, task.id))
+                const [note, setNote] = createSignal('')
+                return <div class="relay-evidence" data-state={evidenceState(item().label, item().manual)} classList={{ 'relay-evidence-manual': item().manual }}>
+                  <p title={task.title}>{evidenceTitle(task.title)}: {item().label}</p>
+                  <Show when={item().screenshots}><p class="relay-meta">{item().screenshots}</p></Show>
+                  <Show when={canRecordManual(record()!, task.id, check, evidence(), runs())}><form onSubmit={async event => { event.preventDefault(); const current = record()!; if (note().trim() && await run((api, options, sessionID) => api.recordManual({ id: current.id, revision: current.revision, taskID: task.id, checkID: check.id, note: note().trim(), sessionID }, options))) setNote('') }}><label>Manual verification note<input maxLength={1000} required value={note()} onInput={event => setNote(event.currentTarget.value)} /></label><button disabled={busy() || !note().trim()}>Record manual verification</button></form></Show>
+                </div>
+              }}</For>
+            </li>
+          }}</For></ul>
         </Show>
-        <Show when={record()!.phase === 'draft' || record()!.phase === 'interrupted'}><div class="relay-form-card"><form onSubmit={async event => { event.preventDefault(); if (await mutate({ type: 'addCheck', check: { id: crypto.randomUUID(), name: checkName().trim(), command: checkCommand().trim(), adapter: checkAdapter(), policy: checkPolicy(), ...(checkScopeValue() === 'final' ? { scope: 'final' } : {}), ...(checkPolicy() === 'not-applicable' ? { reason: checkReason().trim() } : {}) } })) { setCheckName(''); setCheckCommand(''); setCheckReason(''); setCheckScopeValue('task') } }}>
+        <Show when={record()!.phase === 'draft' || record()!.phase === 'interrupted'}><div class="relay-form-card"><form onSubmit={async event => { event.preventDefault(); if (await mutate({ type: 'addCheck', check: { id: crypto.randomUUID(), name: checkName().trim(), command: checkCommand().trim(), ...(checkCwd().trim() ? { cwd: checkCwd().trim() } : {}), adapter: checkAdapter(), policy: checkPolicy(), ...(checkScopeValue() === 'final' ? { scope: 'final' } : {}), ...(checkPolicy() === 'not-applicable' ? { reason: checkReason().trim() } : {}) } })) { setCheckName(''); setCheckCommand(''); setCheckCwd(''); setCheckReason(''); setCheckScopeValue('task') } }}>
           <div class="relay-form-grid">
             <label>Check name<input maxLength={120} required value={checkName()} onInput={event => setCheckName(event.currentTarget.value)} /></label>
             <label>Check command<input maxLength={160} required value={checkCommand()} onInput={event => setCheckCommand(event.currentTarget.value)} /></label>
           </div>
+          <label>Working directory (optional)<input maxLength={200} placeholder="packages/web" value={checkCwd()} onInput={event => setCheckCwd(event.currentTarget.value)} /></label>
           <div class="relay-form-grid">
             <label>Adapter<select value={checkAdapter()} onChange={event => setCheckAdapter(event.currentTarget.value as Check['adapter'])}><option value="command">Command</option><option value="playwright">Playwright</option></select></label>
             <label>Verification policy<select value={checkPolicy()} onChange={event => setCheckPolicy(event.currentTarget.value as Check['policy'])}><option value="automated-required">Automated required</option><option value="manual-allowed">Manual allowed</option><option value="not-applicable">Not applicable</option></select></label>
             <label>Check scope<select value={checkScopeValue()} onChange={event => setCheckScopeValue(event.currentTarget.value as 'task' | 'final')}><option value="task">Each task</option><option value="final">Final gate</option></select></label>
           </div>
           <Show when={checkPolicy() === 'not-applicable'}><label>Not applicable reason<input maxLength={500} required value={checkReason()} onInput={event => setCheckReason(event.currentTarget.value)} /></label></Show>
-          <p class="relay-meta">Commands run in the record directory with plugin privileges after plan approval. Playwright writes PNGs to .screenshots/.</p>
+          <p class="relay-meta">Commands run with plugin privileges after plan approval. Working directory is relative to the record directory; leave blank to use it. Playwright PNGs default to .screenshots/ within the check working directory.</p>
           <button disabled={busy()}>Add check</button>
         </form></div></Show>
       </section>

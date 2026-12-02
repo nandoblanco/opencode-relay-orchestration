@@ -39,8 +39,8 @@ export function evaluateApproval(input: { action: string; effect: 'allow' | 'den
     input.message = input.message.replace(/[?.]$/, '') + `: ${shown.join('; ')}${more ? ` (+${more} more)` : ''}.`
   }
   if (Array.from(input.message).length > 240) input.message = Array.from(input.message).slice(0, 237).join('') + '...'
-  const checks = input.metadata?.checks as { name: string; command: string; scope?: string }[] | undefined
-  if (checks) input.message += `\nChecks: ${Number(input.metadata?.checkCount) || 0}\n${checks.slice(0, 10).map(check => `${promptTitle(check.name, 120)}${check.scope === 'final' ? ' [final]' : ''}: ${check.command}`).join('\n')}${Number(input.metadata?.checkCount) > checks.length ? `\n+${Number(input.metadata?.checkCount) - checks.length} more` : ''}`
+  const checks = input.metadata?.checks as { name: string; command: string; cwd?: string; scope?: string }[] | undefined
+  if (checks) input.message += `\nChecks: ${Number(input.metadata?.checkCount) || 0}\n${checks.slice(0, 10).map(check => `${promptTitle(check.name, 120)}${check.scope === 'final' ? ' [final]' : ''}${check.cwd ? ` [cwd: ${promptTitle(check.cwd, 80)}]` : ''}: ${check.command}`).join('\n')}${Number(input.metadata?.checkCount) > checks.length ? `\n+${Number(input.metadata?.checkCount) - checks.length} more` : ''}`
 }
 export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
   const getConfig = async () => effectiveConfig(ctx.options, await ctx.storage.get('relay/config') as SavedConfig | undefined)
@@ -266,7 +266,7 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
           if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')
           try { await ctx.permission.assert({ sessionID: sessionID!,
             action: approveAction, resources: [`${input.recordID}@${input.expectedRevision}`],
-            metadata: { recordID: input.recordID, title: promptTitle(record.title), taskTitles: record.tasks.slice(0, 3).map(task => promptTitle(task.title, 32)), taskCount: record.tasks.length, checks: record.checks.slice(0, 10).map(check => ({ name: promptTitle(check.name, 120), command: check.command, ...(check.scope === 'final' ? { scope: 'final' } : {}) })), checkCount: record.checks.length, revision: input.expectedRevision, kind: input.kind } }) }
+            metadata: { recordID: input.recordID, title: promptTitle(record.title), taskTitles: record.tasks.slice(0, 3).map(task => promptTitle(task.title, 32)), taskCount: record.tasks.length, checks: record.checks.slice(0, 10).map(check => ({ name: promptTitle(check.name, 120), command: check.command, ...(check.cwd ? { cwd: check.cwd } : {}), ...(check.scope === 'final' ? { scope: 'final' } : {}) })), checkCount: record.checks.length, revision: input.expectedRevision, kind: input.kind } }) }
           catch (failure) {
             // Exact host tags mean declined or cancelled, not a transport/internal failure.
             if (pending.get(key)?.token !== token) throw new StoreError('approval_withdrawn')

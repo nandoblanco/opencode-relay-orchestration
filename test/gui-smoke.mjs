@@ -48,6 +48,21 @@ try {
           state.calls.push(['mutate', options]); if (state.mutationPending) await new Promise(resolve => { state.releaseMutation = resolve }); if (state.stale) { state.stale = false; const record = state.records.find(item => item.id === input.recordID); record.revision++; record.planRevision++; record.phase = 'draft'; record.tasks.push({ id: `external-${record.revision}`, title: 'Change from another client', status: 'pending', fixCycles: 0, updatedAt: '2026-11-19T12:00:00Z' }); throw { type: 'stale_revision', message: 'stale_revision', data: { currentRevision: record.revision } } }
           const record = state.records.find(item => item.id === input.recordID)
           if (input.op.type === 'addCheck') { record.checks ??= []; record.checks.push(input.op.check); record.revision++; record.planRevision++; record.phase = 'draft'; delete record.interruptReason; return structuredClone(record) }
+          if (input.op.type === 'updateCheck') {
+            const target = record.checks.find(check => check.id === input.op.checkID)
+            if (!target) throw { type: 'invalid_op' }
+            const patch = input.op.patch
+            if (patch.name !== undefined) target.name = patch.name.trim()
+            if (patch.command !== undefined) target.command = patch.command.trim()
+            if (patch.cwd !== undefined) { if (patch.cwd === null) delete target.cwd; else target.cwd = patch.cwd.trim() }
+            if (patch.adapter !== undefined) target.adapter = patch.adapter
+            if (patch.policy !== undefined) target.policy = patch.policy
+            if (patch.scope !== undefined) target.scope = patch.scope
+            if (patch.preflight !== undefined) { if (patch.preflight) target.preflight = true; else delete target.preflight }
+            if (patch.reason !== undefined) { if (patch.reason === null) delete target.reason; else target.reason = patch.reason.trim() }
+            record.revision++; record.planRevision++; record.phase = 'draft'; delete record.interruptReason
+            return structuredClone(record)
+          }
           if (input.op.type === 'removeCheck') { record.checks = record.checks.filter(check => check.id !== input.op.checkID); record.revision++; record.planRevision++; record.phase = 'draft'; delete record.interruptReason; return structuredClone(record) }
           if (['completed', 'cancelled'].includes(record.phase)) throw { type: 'invalid_op' }
           if (record.revision !== input.expectedRevision) throw { type: 'stale_revision', data: { currentRevision: record.revision } }
@@ -602,7 +617,7 @@ try {
             { id: 't2', title: 'Run end-to-end visual check', status: 'pending', fixCycles: 0, updatedAt: record.updatedAt },
           ],
           checks: [
-            { id: 'final-pw', name: 'Final browser check', adapter: 'playwright', command: 'npx playwright test', policy: 'automated-required', scope: 'final' },
+            { id: 'final-pw', name: 'Final browser check', adapter: 'playwright', command: 'npx playwright test', cwd: 'packages/web', policy: 'automated-required', scope: 'final' },
           ],
         }]
         window.smoke.runs = []
@@ -615,16 +630,30 @@ try {
       await page.getByRole('button', { name: 'Save scope', exact: true }).click()
       await page.getByText('Scope: src/styles/**, src/theme.css', { exact: true }).waitFor()
       await page.getByText('Policy: automated-required · Final gate', { exact: true }).waitFor()
+      await page.getByText('cwd: packages/web', { exact: true }).waitFor()
       await page.getByText(/Deferred to final gate/).first().waitFor()
+      await page.getByRole('button', { name: 'Edit Final browser check', exact: true }).click()
+      const editForm = page.locator('.relay-check-form')
+      await editForm.getByLabel('Check command', { exact: true }).fill('npm run test:e2e')
+      await editForm.getByLabel('Working directory (blank for repo root)', { exact: true }).fill('apps/web')
+      await editForm.getByRole('button', { name: 'Save check', exact: true }).click()
+      await page.getByText('cwd: apps/web', { exact: true }).waitFor()
+      await page.getByText('playwright: npm run test:e2e', { exact: true }).waitFor()
       await page.getByLabel('Task title', { exact: true }).fill('Tighten report escaping')
       await page.getByLabel('Allowed paths (optional)', { exact: true }).fill('src/report.ts, test/report.test.ts')
       await page.getByRole('button', { name: 'Add task', exact: true }).click()
       await page.getByText('Scope: src/report.ts, test/report.test.ts', { exact: true }).waitFor()
       await page.getByLabel('Check name', { exact: true }).fill('Unit suite')
       await page.getByLabel('Check command', { exact: true }).fill('npm test')
+      await page.getByLabel('Working directory (optional)', { exact: true }).fill('packages/cli')
       await page.getByRole('combobox', { name: 'Check scope', exact: true }).selectOption('final')
       await page.getByRole('button', { name: 'Add check', exact: true }).click()
+      await page.getByText('cwd: packages/cli', { exact: true }).waitFor()
       await page.getByRole('button', { name: 'Remove Unit suite', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Edit Unit suite', exact: true }).click()
+      assert.equal(await page.locator('.relay-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+      await page.screenshot({ path: join(root, `.screenshots/check-cwd-edit-${width}.png`), fullPage: true })
+      await page.getByRole('button', { name: 'Cancel', exact: true }).last().click()
       assert.equal(await page.locator('.relay-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
       await page.screenshot({ path: join(root, `.screenshots/m7-scope-final-${width}.png`), fullPage: true })
     }

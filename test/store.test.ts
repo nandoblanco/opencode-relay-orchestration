@@ -518,3 +518,104 @@ test('interrupted records allow mid-flight check edits, updateTaskScope, retryTa
   r = await store.mutate(r.id, r.revision, { type: 'updateTaskScope', taskID: r.tasks[1].id })
   assert.equal(r.tasks[1].allowedPaths, undefined)
 })
+
+test('Check.cwd validation, command lint (npm --prefix ... pack), updateCheck in draft/interrupted, and legacy schemaVersion 3 compatibility', async () => {
+  const storage = memoryStorage(); const store = createStore(storage, location)
+  let r = await store.create('Multi-package checks')
+  assert.equal(r.schemaVersion, 3)
+
+  // Rejects absolute cwd and parent traversal
+  for (const badCwd of ['/abs/path', 'C:\\abs\\path', '../outside', 'packages/../../escape', '   ']) {
+    await assert.rejects(
+      store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'bad-cwd', cwd: badCwd } }),
+      (err: unknown) => err instanceof StoreError && err.code === 'invalid_op' && /Invalid check cwd/.test(err.message),
+    )
+  }
+
+  // Rejects npm --prefix ... pack trap on addCheck with actionable fix message
+  for (const badCmd of ['npm --prefix packages/cli pack --dry-run', 'npm --prefix=packages/cli pack', 'npm pack --prefix packages/cli --dry-run']) {
+    await assert.rejects(
+      store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'bad-cmd', command: badCmd } }),
+      (err: unknown) => err instanceof StoreError && err.code === 'invalid_op' && /npm --prefix \.\.\. pack/.test(err.message) && /cwd/.test(err.message),
+    )
+  }
+
+  // Allows valid npm --prefix <dir> run pack and npm pack --dry-run ./<dir> and cwd-scoped npm pack --dry-run
+  r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'pkg-pack', name: 'Pack CLI', command: 'npm pack --dry-run', cwd: 'packages/cli', scope: 'final' } })
+  assert.equal(r.checks[0].cwd, 'packages/cli')
+  r = await store.mutate(r.id, r.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'run-pack', name: 'Run pack script', command: 'npm --prefix packages/cli run pack' } })
+  assert.equal(r.checks[1].cwd, undefined)
+
+  // updateCheck in draft updates fields, rejects duplicate name / bad cwd / lint trap, and clears cwd with null
+  await assert.rejects(
+    store.mutate(r.id, r.revision, { type: 'updateCheck', checkID: 'pkg-pack', patch: { name: 'Run pack script' } }),
+    (err: unknown) => err instanceof StoreError && err.code === 'invalid_op' && /Invalid check name/.test(err.message),
+  )
+  await assert.rejects(
+    store.mutate(r.id, r.revision, { type: 'updateCheck', checkID: 'pkg-pack', patch: { cwd: '../escape' } }),
+    (err: unknown) => err instanceof StoreError && err.code === 'invalid_op' && /Invalid check cwd/.test(err.message),
+  )
+  await assert.rejects(
+    store.mutate(r.id, r.revision, { type: 'updateCheck', checkID: 'pkg-pack', patch: { command: 'npm --prefix packages/cli pack --dry-run' } }),
+    (err: unknown) => err instanceof StoreError && err.code === 'invalid_op' && /npm --prefix \.\.\. pack/.test(err.message),
+  )
+  r = await store.mutate(r.id, r.revision, { type: 'updateCheck', checkID: 'pkg-pack', patch: { command: 'npm pack --dry-run ./packages/cli', cwd: null, policy: 'manual-allowed' } })
+  assert.equal(r.checks[0].command, 'npm pack --dry-run ./packages/cli')
+  assert.equal(r.checks[0].cwd, undefined)
+  assert.equal(r.checks[0].policy, 'manual-allowed')
+
+  // updateCheck in interrupted preserves already-approved completed tasks for sign-off (same as addCheck)
+  let r2 = await store.create('Interrupted updateCheck')
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'addTask', title: 'Task 1' })
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'addTask', title: 'Task 2' })
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'addCheck', check: { ...verificationCheck, id: 'c1', name: 'Tests', command: 'npm test', cwd: 'packages/a' } })
+  r2 = await store.approve(r2.id, r2.revision, async () => {})
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'start' })
+  const t1 = r2.tasks[0].id; const t2 = r2.tasks[1].id
+  const b1 = await store.createRun({ recordID: r2.id, taskID: t1, role: 'builder', stage: 'build', sessionID: 's1', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-30T10:00:00Z', endedAt: '2026-11-30T10:00:01Z', report: { outcome: 'done', summary: 'ok', checks: [] } })
+  const e1 = await store.createEvidence({ recordID: r2.id, taskID: t1, checkID: 'c1', buildRunID: b1.id, result: 'passed', source: 'adapter', screenshots: [], startedAt: 1, endedAt: 2, durationMs: 1 })
+  const rev1 = await store.createRun({ recordID: r2.id, taskID: t1, role: 'reviewer', stage: 'review', sessionID: 's2', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-30T10:00:02Z', endedAt: '2026-11-30T10:00:03Z', evidenceIDs: [e1.id], report: { verdict: 'approve', summary: 'ok', findings: [], inspected: [] } })
+  r2 = await store.write(r2.id, r2.revision, next => {
+    next.phase = 'interrupted'; next.interruptReason = 'check cwd not found: packages/a'
+    next.tasks[0].status = 'completed'; next.tasks[1].status = 'blocked'; next.tasks[1].fixCycles = 1
+  })
+  const prevPlanRev = r2.planRevision
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'updateCheck', checkID: 'c1', patch: { cwd: 'packages/b' } })
+  assert.equal(r2.phase, 'draft')
+  assert.equal(r2.planRevision, prevPlanRev + 1)
+  assert.equal(r2.interruptReason, undefined)
+  assert.equal(r2.checks[0].cwd, 'packages/b')
+  assert.deepEqual(r2.checks[0].exemptReviewIDs, [rev1.id])
+  r2 = await store.approve(r2.id, r2.revision, async () => {})
+  r2 = await store.mutate(r2.id, r2.revision, { type: 'start' })
+  const b2 = await store.createRun({ recordID: r2.id, taskID: t2, role: 'builder', stage: 'build', sessionID: 's3', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-30T10:01:00Z', endedAt: '2026-11-30T10:01:01Z', report: { outcome: 'done', summary: 'ok', checks: [] } })
+  const e2 = await store.createEvidence({ recordID: r2.id, taskID: t2, checkID: 'c1', buildRunID: b2.id, result: 'passed', source: 'adapter', screenshots: [], startedAt: 3, endedAt: 4, durationMs: 1 })
+  await store.createRun({ recordID: r2.id, taskID: t2, role: 'reviewer', stage: 'review', sessionID: 's4', model: { providerID: 't', id: 'm' }, attempt: 1, status: 'reported', startedAt: '2026-11-30T10:01:02Z', endedAt: '2026-11-30T10:01:03Z', evidenceIDs: [e2.id], report: { verdict: 'approve', summary: 'ok', findings: [], inspected: [] } })
+  r2 = await store.write(r2.id, r2.revision, next => { next.tasks[1].status = 'completed' })
+  const signed = await store.signOff(r2.id, r2.revision, async () => {})
+  assert.equal(signed.phase, 'completed')
+
+  // Legacy schemaVersion: 3 record without cwd loads and signs off cleanly
+  const legacyStorage = memoryStorage()
+  const legacyStore = createStore(legacyStorage, location)
+  const legacyRecord = {
+    schemaVersion: 3,
+    id: 'legacy-no-cwd',
+    revision: 2,
+    planRevision: 1,
+    phase: 'draft',
+    title: 'Legacy schema 3 record',
+    location,
+    createdAt: '2026-11-24T00:00:00.000Z',
+    updatedAt: '2026-11-24T00:00:00.000Z',
+    tasks: [{ id: 'lt1', title: 'Legacy task', status: 'pending', fixCycles: 0, updatedAt: '2026-11-24T00:00:00.000Z' }],
+    checks: [{ id: 'lc1', name: 'Legacy tests', adapter: 'command', command: 'npm test', policy: 'automated-required' }],
+    approvals: [],
+  }
+  await legacyStorage.set(`relay/records/${encodeURIComponent(location.projectID)}/legacy-no-cwd`, legacyRecord)
+  const loaded = await legacyStore.get('legacy-no-cwd')
+  assert.equal(loaded.schemaVersion, 3)
+  assert.equal(loaded.checks[0].cwd, undefined)
+  const editedLegacy = await legacyStore.mutate(loaded.id, loaded.revision, { type: 'updateCheck', checkID: 'lc1', patch: { cwd: 'apps/web' } })
+  assert.equal(editedLegacy.checks[0].cwd, 'apps/web')
+})

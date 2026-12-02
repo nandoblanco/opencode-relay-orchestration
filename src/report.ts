@@ -13,7 +13,7 @@ export function auditMarkdown(record: RecordInfo, runs: RunInfo[], evidence: Evi
   const lines = [`# ${text(record.title)}`, '', `- Phase: ${record.phase}`, `- Revision: ${record.revision}; plan revision: ${record.planRevision}`, `- Location: ${directory}`, ...(record.cancelReason ? [`- Cancelled: ${text(record.cancelReason)}`] : []), '', '## Approvals', ...record.approvals.map(item => `- ${item.kind}; revision ${item.revision}; ${item.source}; ${text(item.approvedAt)}`), '', '## Tasks']
   for (const task of record.tasks) lines.push(`- ${text(task.title)}; ${task.status}; owner ${text(task.owner?.role ?? 'unassigned')}; fix cycles ${task.fixCycles}${task.allowedPaths?.length ? `; scope: ${task.allowedPaths.map(item => text(item)).join(', ')}` : ''}`)
   lines.push('', '## Checks')
-  for (const check of record.checks) lines.push(`- ${text(check.name)}; ${check.adapter}; ${check.policy}${check.scope === 'final' ? '; final gate' : ''}; command: ${text(check.command)}`)
+  for (const check of record.checks) lines.push(`- ${text(check.name)}; ${check.adapter}; ${check.policy}${check.scope === 'final' ? '; final gate' : ''}${check.cwd ? `; cwd: ${text(check.cwd)}` : ''}; command: ${text(check.command)}`)
   lines.push('', '## Runs', '| Stage | Role | Model | Attempt | Status | Duration ms | Tokens |', '| --- | --- | --- | --- | --- | --- | --- |')
   for (const run of runs) lines.push(`| ${run.stage} | ${run.role} | ${text(`${run.model.providerID}/${run.model.id}${run.model.variant ? `/${run.model.variant}` : ''}`)} | ${run.attempt} | ${run.status} | ${run.durationMs ?? 'unavailable'} | ${run.tokens ? tokensMessage([run]) : 'unavailable'} |`)
   lines.push('', '## Evidence')

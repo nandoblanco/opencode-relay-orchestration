@@ -23,16 +23,58 @@ export function migrate(value: unknown): RecordInfo {
   if ((record.schemaVersion as number) === 2) record = { ...record, schemaVersion: 3, checks: [] }
   return record
 }
+const CHECK_CONTROL = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u{e0000}-\u{e007f}]/u
+const CHECK_KEYS = ['id', 'name', 'adapter', 'command', 'cwd', 'policy', 'scope', 'preflight', 'reason', 'screenshotDir', 'timeoutMs']
+const CHECK_PATCH_KEYS = ['name', 'command', 'cwd', 'adapter', 'policy', 'scope', 'preflight', 'reason']
+export function validateCheckCwd(cwd: unknown): string | undefined {
+  if (cwd === undefined) return undefined
+  if (typeof cwd !== 'string') throw new StoreError('invalid_op', undefined, 'Invalid check cwd: must be a repo-relative directory path.')
+  const trimmed = cwd.trim()
+  if (!trimmed || Array.from(trimmed).length > 200 || CHECK_CONTROL.test(trimmed)) throw new StoreError('invalid_op', undefined, 'Invalid check cwd: must be a non-empty repo-relative directory path (max 200 chars) without control characters.')
+  if (/^(?:[a-z]:|[\\/])/i.test(trimmed)) throw new StoreError('invalid_op', undefined, `Invalid check cwd "${trimmed}": path must be repo-relative.`)
+  if (trimmed.split(/[\\/]/).includes('..')) throw new StoreError('invalid_op', undefined, `Invalid check cwd "${trimmed}": path cannot traverse parent directories ("..").`)
+  return trimmed
+}
+export function lintCheckCommand(command: string): string | undefined {
+  for (const segment of command.split(/&&|\|\||;/)) {
+    const tokens: string[] = []
+    for (const match of segment.matchAll(/"([^"]+)"|'([^']+)'|(\S+)/g)) {
+      const value = match[1] ?? match[2] ?? match[3]
+      if (value) tokens.push(value)
+    }
+    if (!tokens.length) continue
+    const bin = tokens[0].toLowerCase()
+    if (bin !== 'npm' && bin !== 'npm.cmd') continue
+    let prefixDir: string | undefined
+    let subcommand: string | undefined
+    for (let i = 1; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (token === '--') break
+      if (token === '--prefix') { prefixDir = tokens[i + 1] ?? ''; i++; continue }
+      if (token.startsWith('--prefix=')) { prefixDir = token.slice('--prefix='.length); continue }
+      if (token.startsWith('-')) continue
+      if (!subcommand) subcommand = token
+    }
+    if (prefixDir !== undefined && subcommand === 'pack') {
+      const dir = prefixDir.replace(/^[./\\]+/, '') || '<dir>'
+      return `Check command uses "npm --prefix ... pack", which ignores --prefix and packs the wrong directory. Set check cwd to "${dir}" with "npm pack --dry-run", or use "npm pack --dry-run ./${dir}".`
+    }
+  }
+  return undefined
+}
 export function validateCheck(check: Check) {
-  if (!check || typeof check !== 'object' || Object.keys(check).some(key => !['id', 'name', 'adapter', 'command', 'policy', 'scope', 'preflight', 'reason', 'screenshotDir', 'timeoutMs'].includes(key))) throw new StoreError('invalid_op')
+  if (!check || typeof check !== 'object' || Object.keys(check).some(key => !CHECK_KEYS.includes(key))) throw new StoreError('invalid_op')
   for (const [key, max] of [['id', 200], ['name', 120], ['command', 160]] as const) if (typeof check[key] !== 'string' || !check[key].trim() || Array.from(check[key]).length > max) throw new StoreError('invalid_op')
-  for (const value of [check.name, check.command, check.reason, check.screenshotDir]) if (typeof value === 'string' && /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u{e0000}-\u{e007f}]/u.test(value)) throw new StoreError('invalid_op')
+  for (const value of [check.name, check.command, check.cwd, check.reason, check.screenshotDir]) if (typeof value === 'string' && CHECK_CONTROL.test(value)) throw new StoreError('invalid_op')
   if (!['command', 'playwright'].includes(check.adapter) || !['automated-required', 'manual-allowed', 'not-applicable'].includes(check.policy)) throw new StoreError('invalid_op')
   if (check.scope !== undefined && !['task', 'final'].includes(check.scope)) throw new StoreError('invalid_op')
   if (check.preflight !== undefined && (typeof check.preflight !== 'boolean' || (check.preflight && checkScope(check) !== 'task'))) throw new StoreError('invalid_op')
   if (check.reason !== undefined && (typeof check.reason !== 'string' || Array.from(check.reason).length > 500) || check.policy === 'not-applicable' && !check.reason?.trim()) throw new StoreError('invalid_op')
+  if (check.cwd !== undefined) validateCheckCwd(check.cwd)
   if (check.screenshotDir !== undefined && (check.adapter !== 'playwright' || typeof check.screenshotDir !== 'string' || !check.screenshotDir.trim() || /^(?:[a-z]:|[\\/])/i.test(check.screenshotDir) || check.screenshotDir.split(/[\\/]/).includes('..'))) throw new StoreError('invalid_op')
   if (check.timeoutMs !== undefined && (!Number.isSafeInteger(check.timeoutMs) || check.timeoutMs <= 0 || check.timeoutMs > 1800000)) throw new StoreError('invalid_op')
+  const lint = lintCheckCommand(check.command)
+  if (lint) throw new StoreError('invalid_op', undefined, lint)
 }
 
 // One writer for every store instance in this module, including different locations.
@@ -69,7 +111,6 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
     const taskChecks = checks.filter(check => checkScope(check) === 'task')
     const finalChecks = checks.filter(check => checkScope(check) === 'final')
     const midFlightTaskChecks = taskChecks.filter(check => check.exemptReviewIDs?.length)
-    const activeCheckIDs = new Set(checks.map(check => check.id))
     const runs = await listRuns(record.id); const evidence = await listEvidence(record.id)
     const evidenceByID = new Map(evidence.map(item => [item.id, item]))
     const valid = (item: Evidence | undefined, check: Check) => Boolean(item && (item.result === 'passed' || item.result === 'manually verified' && check.policy === 'manual-allowed'))
@@ -87,9 +128,10 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
       if (taskCurrent.some((item, index) => !valid(item, requiredTaskChecks[index])) || taskCurrent.some(item => !review.evidenceIDs!.includes(item!.id))) throw new StoreError('verification_incomplete')
       const finalCurrent = finalChecks.map(check => evidence.findLast(item => item.taskID === task.id && item.checkID === check.id && item.buildRunID === build.id))
       const hasFinalEvidence = finalChecks.length > 0 && finalCurrent.every((item, index) => valid(item, finalChecks[index])) && finalCurrent.every(item => review.evidenceIDs!.includes(item!.id))
+      const requiredCheckIDs = new Set([...requiredTaskChecks.map(check => check.id), ...(hasFinalEvidence ? finalChecks.map(check => check.id) : [])])
       const relevantEvidenceIDs = review.evidenceIDs.filter(id => {
         const item = evidenceByID.get(id)
-        return !item || item.taskID !== task.id || item.buildRunID !== build.id || activeCheckIDs.has(item.checkID)
+        return !item || item.taskID !== task.id || item.buildRunID !== build.id || requiredCheckIDs.has(item.checkID)
       })
       const expectedLength = hasFinalEvidence ? taskCurrent.length + finalCurrent.length : taskCurrent.length
       if (relevantEvidenceIDs.length !== expectedLength) throw new StoreError('verification_incomplete')
@@ -228,22 +270,59 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
       return changed
     },
     async mutate(id: string, revision: number, op: Op) {
-      const runs = op.type === 'addCheck' ? await listRuns(id).catch(() => []) : []
+      const runs = op.type === 'addCheck' || op.type === 'updateCheck' ? await listRuns(id).catch(() => []) : []
       return write(id, revision, record => {
         if (record.phase === 'completed' || record.phase === 'cancelled') throw new StoreError('invalid_op')
-        if (op.type === 'addCheck' || op.type === 'removeCheck') {
+        if (op.type === 'addCheck' || op.type === 'updateCheck' || op.type === 'removeCheck') {
           if (!['draft', 'interrupted'].includes(record.phase)) throw new StoreError('invalid_op')
+          const exemptCompletedReviews = () => record.tasks
+            .filter(task => task.status === 'completed')
+            .map(task => runs.findLast(run => run.taskID === task.id && run.stage === 'review' && run.status === 'reported' && run.report && 'verdict' in run.report && run.report.verdict === 'approve')?.id)
+            .filter((runID): runID is string => Boolean(runID))
           if (op.type === 'addCheck') {
             const check = structuredClone(op.check)
             delete check.exemptReviewIDs
             validateCheck(check)
+            if (check.cwd !== undefined) check.cwd = check.cwd.trim()
             if (record.checks.some(existing => existing.id === check.id || existing.name.trim() === check.name.trim())) throw new StoreError('invalid_op')
             if (record.checks.length >= 20) throw new StoreError('limit_exceeded')
-            if (record.phase === 'interrupted' && checkScope(check) === 'task') {
-              const exempt = record.tasks.filter(task => task.status === 'completed').map(task => runs.findLast(run => run.taskID === task.id && run.stage === 'review' && run.status === 'reported' && run.report && 'verdict' in run.report && run.report.verdict === 'approve')?.id).filter((runID): runID is string => Boolean(runID))
+            if (checkScope(check) === 'task' && check.policy !== 'not-applicable') {
+              const exempt = exemptCompletedReviews()
               if (exempt.length) check.exemptReviewIDs = exempt
             }
             record.checks.push(check)
+          } else if (op.type === 'updateCheck') {
+            const index = record.checks.findIndex(check => check.id === op.checkID)
+            if (index < 0 || !op.patch || typeof op.patch !== 'object' || Array.isArray(op.patch)) throw new StoreError('invalid_op')
+            const keys = Object.keys(op.patch)
+            if (keys.some(key => !CHECK_PATCH_KEYS.includes(key)) || !keys.some(key => (op.patch as Record<string, unknown>)[key] !== undefined)) throw new StoreError('invalid_op')
+            const next = structuredClone(record.checks[index])
+            delete next.exemptReviewIDs
+            if (op.patch.name !== undefined) next.name = op.patch.name
+            if (op.patch.command !== undefined) next.command = op.patch.command
+            if (op.patch.cwd !== undefined) {
+              if (op.patch.cwd === null) delete next.cwd
+              else next.cwd = op.patch.cwd
+            }
+            if (op.patch.adapter !== undefined) {
+              next.adapter = op.patch.adapter
+              if (next.adapter !== 'playwright') delete next.screenshotDir
+            }
+            if (op.patch.policy !== undefined) next.policy = op.patch.policy
+            if (op.patch.scope !== undefined) next.scope = op.patch.scope
+            if (op.patch.preflight !== undefined) next.preflight = op.patch.preflight
+            if (op.patch.reason !== undefined) {
+              if (op.patch.reason === null) delete next.reason
+              else next.reason = op.patch.reason
+            }
+            validateCheck(next)
+            if (next.cwd !== undefined) next.cwd = next.cwd.trim()
+            if (record.checks.some((existing, i) => i !== index && existing.name.trim() === next.name.trim())) throw new StoreError('invalid_op', undefined, `Invalid check name: "${next.name.trim()}" is already used in this record.`)
+            if (checkScope(next) === 'task' && next.policy !== 'not-applicable') {
+              const exempt = exemptCompletedReviews()
+              if (exempt.length) next.exemptReviewIDs = exempt
+            }
+            record.checks[index] = next
           } else {
             const index = record.checks.findIndex(check => check.id === op.checkID)
             if (index < 0) throw new StoreError('invalid_op')

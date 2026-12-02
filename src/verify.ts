@@ -1,5 +1,5 @@
 import { stat, readdir, readFile } from 'node:fs/promises'
-import { resolve, join, dirname, delimiter } from 'node:path'
+import { resolve, join, dirname, delimiter, relative, isAbsolute, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import type { Check, Evidence } from './model.ts'
@@ -12,6 +12,21 @@ const OUTPUT_LIMIT = 4000
 const OUTPUT_HEAD = 1200
 const OUTPUT_MARKER = '\n...[truncated]...\n'
 const PLAYWRIGHT_PKGS = ['playwright', '@playwright/test'] as const
+const CWD_CONTROL = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u{e0000}-\u{e007f}]/u
+export function resolveCheckCwd(directory: string, cwd?: string): { ok: true; path: string } | { ok: false; reason: string } {
+  const root = resolve(directory)
+  if (cwd === undefined) return { ok: true, path: root }
+  const trimmed = cwd.trim()
+  if (!trimmed || CWD_CONTROL.test(trimmed) || /^(?:[a-z]:|[\\/])/i.test(trimmed) || trimmed.split(/[\\/]/).includes('..')) {
+    return { ok: false, reason: `invalid check cwd: ${cwd}` }
+  }
+  const target = resolve(root, trimmed)
+  const rel = relative(root, target)
+  if (rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('../') || isAbsolute(rel)) {
+    return { ok: false, reason: `invalid check cwd: ${cwd}` }
+  }
+  return { ok: true, path: target }
+}
 export function clipOutput(text: string, limit = OUTPUT_LIMIT, head = OUTPUT_HEAD) {
   if (text.length <= limit) return text
   if (limit <= OUTPUT_MARKER.length) return text.slice(0, limit)
@@ -105,11 +120,21 @@ export async function preflight(directory: string, checks: Check[], importer = c
   try { exists = (await stat(directory)).isDirectory() } catch {}
   const results = await Promise.all(checks.map(async check => {
     let reason = !available ? 'child_process unavailable' : !exists ? 'directory unavailable' : ''
+    const resolvedCwd = resolveCheckCwd(directory, check.cwd)
+    if (!reason && !resolvedCwd.ok) reason = resolvedCwd.reason
     if (!reason && check.adapter === 'playwright') {
-      const require = requireFrom(resolve(directory, 'package.json'))
+      const searchDirs = resolvedCwd.ok && resolvedCwd.path !== resolve(directory) ? [resolvedCwd.path, directory] : [directory]
       let found = false
-      for (const name of PLAYWRIGHT_PKGS) { try { require.resolve(name); found = true; break } catch {} }
-      if (!found && requireFrom === createRequire) found = await hasPlaywrightFallback(directory, check.command)
+      for (const dir of searchDirs) {
+        const require = requireFrom(resolve(dir, 'package.json'))
+        for (const name of PLAYWRIGHT_PKGS) { try { require.resolve(name); found = true; break } catch {} }
+        if (found) break
+      }
+      if (!found && requireFrom === createRequire) {
+        for (const dir of searchDirs) {
+          if (await hasPlaywrightFallback(dir, check.command)) { found = true; break }
+        }
+      }
       if (!found) reason = 'Playwright package unavailable'
     }
     return { checkID: check.id, available: !reason, ...(reason ? { reason } : {}) }
@@ -118,10 +143,24 @@ export async function preflight(directory: string, checks: Check[], importer = c
 }
 export async function runCheck(directory: string, check: Check, signal?: AbortSignal, importer = childProcess): Promise<CheckResult> {
   const startedAt = Date.now(); let output = ''; let head = ''; let tail = ''; let overflow = false; let timedOut = false
+  const resolvedCwd = resolveCheckCwd(directory, check.cwd)
+  if (!resolvedCwd.ok) {
+    const endedAt = Date.now()
+    return { result: 'failed', source: 'adapter', reason: resolvedCwd.reason, output: '', screenshots: [], startedAt, endedAt, durationMs: endedAt - startedAt }
+  }
+  const runDir = resolvedCwd.path
+  if (check.cwd !== undefined) {
+    let cwdExists = false
+    try { cwdExists = (await stat(runDir)).isDirectory() } catch {}
+    if (!cwdExists) {
+      const endedAt = Date.now()
+      return { result: 'failed', source: 'adapter', reason: `check cwd not found: ${check.cwd}`, output: '', screenshots: [], startedAt, endedAt, durationMs: endedAt - startedAt }
+    }
+  }
   const { spawn } = await importer()
   signal?.throwIfAborted()
   const exitCode = await new Promise<number>((done, reject) => {
-    const child = spawn(check.command, { shell: true, cwd: directory, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...(process.platform !== 'win32' ? { detached: true } : {}) })
+    const child = spawn(check.command, { shell: true, cwd: runDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...(process.platform !== 'win32' ? { detached: true } : {}) })
     const tailBudget = OUTPUT_LIMIT - OUTPUT_HEAD - OUTPUT_MARKER.length
     const append = (data: Buffer) => {
       const chunk = data.toString()
@@ -173,7 +212,7 @@ export async function runCheck(directory: string, check: Check, signal?: AbortSi
         }
       }
     }
-    await collect(resolve(directory, check.screenshotDir ?? '.screenshots'))
+    await collect(resolve(runDir, check.screenshotDir ?? '.screenshots'))
     found.sort((a, b) => a.path.localeCompare(b.path))
     const totalBytes = found.reduce((sum, item) => sum + item.bytes, 0)
     if (found.length > MAX_SCREENSHOT_COUNT) capReason = `screenshot cap exceeded: ${found.length} files exceeds limit ${MAX_SCREENSHOT_COUNT}`
