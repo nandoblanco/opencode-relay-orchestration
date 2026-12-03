@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-02)
 
 - Keep worker/explorer aborts, interrupted outcomes, and interrupted planner replacements separate from model-failure alerts. Scope planner stop deduplication to each manual recovery attempt so returning to an earlier model still reports a new failure.
 - Notify the parent chat when planner, builder, reviewer, or explorer recovery switches models or stops, naming models/variants, preserved progress, unchanged saved settings, and the next recovery command. Reuse deduplicated, failure-isolated `ctx.session.synthetic` delivery for planner/explorer alerts and worker stop details.
