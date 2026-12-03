@@ -86,8 +86,8 @@ async function harness(options: object = {}, storage = memoryStorage(), adapter 
   return { ctx, store, storage, call, plan, mutate, report, finish, activity, created, prompts, synthetics, interrupts, assertions, events, tokens, dispose, evaluate: (event: any) => evaluateHook(event), hold: () => { hold = true }, allow: () => allow(), deny: () => { deny = true }, failPrompt: () => { promptFailure = true }, failSynthetic: () => { syntheticFailure = true }, hangInterrupt: () => { hangingInterrupt = true }, hangGet: () => { hangingGet = true }, workerGets: () => workerGets }
 }
 
-test('Neon failed outcome falls back before the missing-report nudge and records the actual model', async t => {
-  const neon = { providerID: 'test', id: 'gemini-4-neon', variant: 'high' }
+for (const id of ['gemini-4-neon', 'glm-5.3-flash']) test(`${id} failed outcome falls back before the missing-report nudge and records the actual model`, async t => {
+  const neon = { providerID: 'test', id, variant: 'high' }
   const starting = { providerID: 'other', id: 'starting', variant: 'medium' }
   const h = await harness({ roles: { builder: neon, reviewer: { providerID: 'test', id: 'review' } } })
   const switches: any[] = []
@@ -102,6 +102,7 @@ test('Neon failed outcome falls back before the missing-report nudge and records
   await until(async () => h.prompts.length === 2)
   assert.deepEqual(switches, [{ sessionID: h.created[0].id, model: starting }])
   assert.match(h.prompts[1].text, /previous model failed/)
+  assert.ok(h.synthetics.some(notice => notice.sessionID === 'parent' && /builder.*switched/.test(notice.text) && notice.text.includes(`test/${id} (high)`) && notice.text.includes('other/starting (medium)')))
   assert.doesNotMatch(h.prompts[1].text, /You finished without calling/)
   await h.finish(0, done)
   await until(async () => h.created.length === 2)
@@ -111,6 +112,98 @@ test('Neon failed outcome falls back before the missing-report nudge and records
 })
 
 const requiredCheck: Check = { id: 'check', name: 'Browser', adapter: 'playwright', command: 'npm test', policy: 'automated-required' }
+for (const stage of ['prompt', 'wait', 'nudge', 'outcome']) test(`worker ${stage} interruption is not a model failure or automatic retry`, async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness()
+  const prompt = h.ctx.session.prompt
+  let calls = 0
+  t.mock.method(h.ctx.session, 'prompt', async (input: Parameters<typeof prompt>[0]) => {
+    calls++
+    if (stage === 'prompt' || (stage === 'nudge' && calls === 2)) throw new DOMException('User interrupted', 'AbortError')
+    await prompt(input)
+  })
+  t.mock.method(h.ctx.session, 'wait', async () => { if (stage === 'wait') throw new DOMException('User interrupted', 'AbortError') })
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: Parameters<typeof get>[0]) => ({ ...await get(input), outcome: stage === 'nudge' ? 'succeeded' : 'interrupted' }) as any)
+  const record = await h.plan()
+  await h.mutate(record.id, { type: 'start' })
+  await until(async () => (await h.store.get(record.id)).phase === 'interrupted')
+  const run = (await h.store.listRuns(record.id)).at(-1)!
+  assert.notEqual(run.modelFailure, true)
+  assert.equal(run.status, 'interrupted')
+  assert.equal(calls, stage === 'nudge' ? 2 : 1)
+  await until(async () => h.synthetics.length > 0)
+  assert.ok(h.synthetics.every(notice => !/working chat model|model replacement|model stopped/.test(notice.text)))
+  await h.dispose()
+})
+for (const role of ['builder', 'reviewer', 'reviewer-after-report']) test(`failed ${role} resumes the same stage and session on a newly selected model`, async t => {
+  t.mock.method(console, 'error', () => {})
+  const broken = { providerID: 'test', id: 'glm-5.3-flash' }
+  const replacement = { providerID: 'other', id: 'replacement', variant: 'high' }
+  let checkRuns = 0
+  const adapter = { preflight: async (_: string, checks: Check[]) => ({ childProcess: true, checks: checks.map(check => ({ checkID: check.id, available: true })) }), runCheck: async () => { checkRuns++; return passed } }
+  const h = await harness({ roles: { builder: broken, reviewer: { ...broken, id: 'review-broken' } } }, memoryStorage(), adapter)
+  const switches: any[] = []
+  let selected = broken
+  let failing = false
+  ;(h.ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), ...(input.sessionID === 'parent' ? { model: selected } : { outcome: failing ? 'failed' : 'succeeded' }) }) as any)
+  t.mock.method(h.ctx.model, 'list', async () => ({ data: [broken, { ...broken, id: 'review-broken' }, replacement].map(model => ({ ...model, enabled: true, capabilities: { tools: true, input: ['text', 'image'] }, variants: [{ id: 'high' }] })) }) as any)
+  let failAfterReport = false
+  const wait = h.ctx.session.wait
+  t.mock.method(h.ctx.session, 'wait', async (input: Parameters<typeof wait>[0]) => { await wait(input); if (failAfterReport) throw Error('transport failed after report') })
+  const record = await h.plan(3, [{ ...requiredCheck, adapter: 'command' }])
+  await h.mutate(record.id, { type: 'start' })
+  await h.finish(0, done)
+  await h.finish(1, approve)
+  await until(async () => (await h.store.get(record.id)).tasks[0].status === 'completed' && h.created.length === 3)
+  if (role !== 'builder') { await h.finish(2, done); await until(async () => h.created.length === 4) }
+  const index = role !== 'builder' ? 3 : 2
+  if (role !== 'builder') selected = { ...broken, id: 'review-broken' }
+  failing = true
+  failAfterReport = role === 'reviewer-after-report'
+  await h.finish(index, failAfterReport ? approve : undefined)
+  await until(async () => (await h.store.get(record.id)).phase === 'interrupted')
+  assert.equal((await h.store.listRuns(record.id)).at(-1)!.modelFailure, true)
+  await until(async () => h.synthetics.some(notice => /No further automatic model replacement/.test(notice.text)))
+  const stopped = h.synthetics.find(notice => /No further automatic model replacement/.test(notice.text))
+  assert.match(stopped.text, role === 'builder' ? /builder stopped on test\/glm-5.3-flash/ : /reviewer stopped on test\/review-broken/)
+  assert.match(stopped.text, /\/relay-resume/)
+  assert.match(stopped.text, /Saved role settings are unchanged/)
+  const interrupted = await h.store.get(record.id)
+  await h.store.write(record.id, interrupted.revision, current => { current.tasks[1].fixCycles = 1 })
+  const before = await h.store.get(record.id)
+  const count = h.created.length
+  const checksBefore = checkRuns
+  selected = replacement
+  failing = false
+  failAfterReport = false
+  await h.mutate(record.id, { type: 'resume' })
+  await until(async () => h.prompts.at(-1)?.text.includes('Continue the existing task and conversation after a model failure'))
+  assert.equal(h.created.length, count)
+  assert.deepEqual(switches.at(-1), { sessionID: h.created[index].id, model: replacement })
+  assert.ok(h.synthetics.some(notice => notice.text.includes(`Relay ${role === 'builder' ? 'builder' : 'reviewer'} switched`) && notice.text.includes('other/replacement (high)')))
+  const run = (await h.store.listRuns(record.id)).at(-1)!
+  assert.equal(run.role, role === 'builder' ? 'builder' : 'reviewer')
+  assert.equal(run.sessionID, h.created[index].id)
+  assert.deepEqual(run.model, replacement)
+  const after = await h.store.get(record.id)
+  assert.deepEqual(after.tasks[0], before.tasks[0])
+  assert.equal(after.tasks[1].fixCycles, 1)
+  assert.equal(after.tasks[2].status, 'pending')
+  assert.deepEqual(after.approvals, before.approvals)
+  if (role !== 'builder') assert.equal(checkRuns, checksBefore)
+  assert.equal((h.ctx.options as any).roles.builder.id, 'glm-5.3-flash')
+  await h.finish(index, role !== 'builder' ? approve : done)
+  if (role === 'builder') { await until(async () => h.created.length === count + 1); await h.finish(count, approve) }
+  await until(async () => h.created.length === count + (role === 'builder' ? 2 : 1))
+  await h.finish(h.created.length - 1, done)
+  await until(async () => h.created.length === count + (role === 'builder' ? 3 : 2))
+  await h.finish(h.created.length - 1, approve)
+  await until(async () => (await h.store.get(record.id)).tasks.every(task => task.status === 'completed'))
+  await h.dispose()
+})
 test('builder includes earlier failed attempts and reviewer reads effective widths at launch', async () => {
   const h = await harness()
   const record = await h.plan()

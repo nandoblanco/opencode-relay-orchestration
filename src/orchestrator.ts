@@ -1,5 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
-import { createFallback } from './fallback.ts'
+import { createFallback, recoveryModel, modelRecoveryNotice, isInterruption } from './fallback.ts'
 import { StoreError, type createStore, type RecordInfo, type Op } from './store.ts'
 import { checkScope, isFinalTask, applicableChecks, type RunInfo, type BuildReport, type ReviewReport } from './model.ts'
 import type { parseConfig } from './config.ts'
@@ -305,6 +305,14 @@ function recoveryOptions(record: RecordInfo, taskIndex?: number): string[] {
       '- /relay-cancel to stop this plan',
     ]
   }
+  if (reason.startsWith('escalated: worker failed')) return [
+    '- Select a working chat model, then /relay-resume to continue the failed stage without changing saved role settings',
+    '- /relay-status or /relay-audit for details, or /relay-cancel to stop',
+  ]
+  if (reason === 'escalated: worker interrupted') return [
+    '- /relay-resume when ready to continue, or /relay-cancel to stop',
+    '- /relay-status or /relay-audit to inspect preserved progress',
+  ]
   return [
     `- /relay-retry ${taskArg} <hint> (or /relay-retry all <hint>) to retry with guidance`,
     `- /relay-set-task-scope ${taskArg} <paths> if file scope needs widening`,
@@ -350,6 +358,8 @@ export function formatParentNotice(record: RecordInfo, kind: 'interrupted' | 're
         ? `Blocked tasks: ${blocked.slice(0, 3).map(item => cleanTitle(item.title, 80)).join('; ')}${blocked.length > 3 ? ` (+${blocked.length - 3} more)` : ''}`
         : ''
   const detail = extractFailureDetail(record, taskID, context?.runs, context?.evidence, context?.detail)
+  const modelRun = context?.runs?.findLast(run => run.modelFailure && (!taskID || run.taskID === taskID))
+  const modelNotice = record.interruptReason?.includes('worker failed') && modelRun ? modelRecoveryNotice(modelRun.role, modelRun.model) : undefined
   const reasonLine = record.interruptReason ? `Reason: ${record.interruptReason}` : ''
   const options = recoveryOptions(record, taskIdx >= 0 ? taskIdx : undefined)
   return {
@@ -359,6 +369,7 @@ export function formatParentNotice(record: RecordInfo, kind: 'interrupted' | 're
       ...(taskLine ? [taskLine] : []),
       message,
       ...(detail ? [`Details: ${detail}`] : []),
+      ...(modelNotice ? [modelNotice.text] : []),
       ...(reasonLine ? [reasonLine] : []),
       'Options:',
       ...options,
@@ -467,7 +478,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
         console.error('Relay parent notification failed', record.id, failure)
       }
     }
-    if (kind !== 'interrupted' || detail?.trim()) { dispatch(); return }
+    if (kind !== 'interrupted' || (detail?.trim() && !record.interruptReason?.includes('worker failed'))) { dispatch(); return }
     void Promise.all([
       store.listRuns(record.id).catch(() => [] as RunInfo[]),
       store.listEvidence(record.id).catch(() => [] as Evidence[]),
@@ -579,14 +590,16 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     }
     return undefined
   }
-  async function finish(run: RunInfo, failed: boolean, timedOut = false, failureDetail = '') {
+  async function finish(run: RunInfo, failed: boolean, timedOut = false, failureDetail = '', interrupted = false) {
     const config = await getConfig(); store.limits(config.limits)
     try {
     const current = (await store.listRuns(run.recordID)).find(item => item.id === run.id)!
     if (current.status !== 'active') return
-    await end(current, failed || timedOut || !current.report ? 'failed' : 'reported')
+    if (failed) await store.updateRun(run.recordID, run.id, item => { item.modelFailure = true })
+    await end(current, interrupted ? 'interrupted' : failed || timedOut || !current.report ? 'failed' : 'reported')
     const record = await store.get(run.recordID)
     if (record.phase !== 'running') return
+    if (interrupted) { await escalate(record.id, run.taskID, 'worker interrupted', `${run.role} execution was interrupted; this was not classified as a model failure`); return }
     if (timedOut) { await escalate(record.id, run.taskID, 'worker timed out', `${run.role} inactive for ${formatTimeout(config.limits.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS)} (attempt ${run.attempt})`); return }
     if (failed) { await escalate(record.id, run.taskID, failureDetail ? `worker failed: ${failureDetail}` : 'worker failed', failureDetail || `${run.role} session failed (attempt ${run.attempt})`); return }
     if (!current.report) { await escalate(record.id, run.taskID, 'no report', `${run.role} exited without calling relay_report even after a recovery nudge (attempt ${run.attempt})`); return }
@@ -628,7 +641,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
       notifyParent(updated, 'ready')
     }
     await driveNow(record.id)
-    } finally { attachments.delete(run.sessionID); scopes.delete(run.sessionID); retryableReports.delete(run.sessionID); watchdogs.get(run.sessionID)?.stop(); watchdogs.delete(run.sessionID); beforeSnapshots.delete(run.id) }
+    } finally { attachments.delete(run.sessionID); scopes.delete(run.sessionID); retryableReports.delete(run.sessionID); watchdogs.get(run.sessionID)?.stop(); watchdogs.delete(run.sessionID); if (!failed) beforeSnapshots.delete(run.id) }
   }
   async function preflightTask(id: string, taskID: string, preflightKey: string, signal: AbortSignal) {
     const config = await getConfig(); store.limits(config.limits)
@@ -671,7 +684,17 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
   }
   async function launch(record: RecordInfo, task: RecordInfo['tasks'][number], runs: RunInfo[], evidence?: Evidence[], preflightDone = false) {
     const config = await getConfig(); store.limits(config.limits)
-    const role = task.status === 'running' && task.owner?.role === 'reviewer' ? 'reviewer' : 'builder'
+    const lastRun = runs.findLast(run => run.taskID === task.id)
+    const resumeRun = lastRun?.modelFailure ? lastRun : undefined
+    const role = resumeRun?.role ?? (task.status === 'running' && task.owner?.role === 'reviewer' ? 'reviewer' : 'builder')
+    if (resumeRun?.role === 'reviewer' && (task.status !== 'running' || task.owner?.role !== 'reviewer')) {
+      record = await store.write(record.id, record.revision, current => {
+        const item = current.tasks.find(item => item.id === task.id)!
+        item.status = 'running'; item.owner = { role: 'reviewer' }
+      })
+      task = record.tasks.find(item => item.id === task.id)!
+      await changed(record)
+    }
     if (role === 'builder' && !preflightDone) {
       const hasPriorBuild = runs.some(run => run.taskID === task.id && run.stage === 'build')
       const preflightKey = `${record.id}:${task.id}:${record.planRevision}`
@@ -723,7 +746,10 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
       }
     }
     const stage = role === 'builder' ? 'build' : 'review'
-    const model = config.models[role]
+    const model = resumeRun && record.sessionID
+      ? await recoveryModel(ctx, record.sessionID, resumeRun.model, record.plannerSession?.previousModel)
+      : config.models[role]
+    if (resumeRun && !model) { await escalate(record.id, task.id, 'worker failed: select another chat model, then /relay-resume'); return }
     if (!model) { await escalate(record.id, task.id, `${role} model not configured`); return }
     const screenshots = (evidence ?? []).flatMap(item => item.screenshots)
     if (screenshots.length > MAX_REVIEW_SCREENSHOTS) { await escalate(record.id, task.id, `screenshot cap exceeded: ${screenshots.length} files exceeds limit ${MAX_REVIEW_SCREENSHOTS}`); return }
@@ -759,17 +785,17 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     }
     let preBuildSnapshot: WorkspaceSnapshot | undefined
     if (role === 'builder') {
-      try { preBuildSnapshot = await captureWorkspaceSnapshot(record.location.directory) }
+      try { preBuildSnapshot = (resumeRun ? beforeSnapshots.get(resumeRun.id) : undefined) ?? await captureWorkspaceSnapshot(record.location.directory) }
       catch (failure) { console.error('Relay pre-build snapshot failed', record.id, failure) }
     }
-    const session = await ctx.session.create({ ...(record.sessionID ? { parentID: record.sessionID } : {}), title: `Relay ${stage}: ${cleanTitle(task.title)}`, model,
+    const session = resumeRun ? (await ctx.session.switchModel({ sessionID: resumeRun.sessionID, model }), { id: resumeRun.sessionID }) : await ctx.session.create({ ...(record.sessionID ? { parentID: record.sessionID } : {}), title: `Relay ${stage}: ${cleanTitle(task.title)}`, model,
       location: { directory: record.location.directory }, permissions: [
         ...['subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', 'relay.configure', 'relay_config_set', 'relay_plan_add', 'relay_plan_submit', 'relay_plan_cancel', 'relay_status', 'relay_explore'].map(action => ({ action, resource: '*', effect: 'deny' as const })),
         ...workerApiDenials,
         ...(role === 'reviewer' ? [...EDIT_ACTIONS, 'shell'].map(action => ({ action, resource: '*', effect: 'deny' as const })) : []),
       ] })
     workers.add(session.id)
-    fallback.track(session.id, model, record.plannerSession?.previousModel)
+    fallback.track(session.id, model, resumeRun ? undefined : record.plannerSession?.previousModel, record.sessionID)
     if (role === 'reviewer') attachments.set(session.id, files.map(file => file.name))
     if (role === 'builder' && task.allowedPaths?.length) scopes.set(session.id, { directory: record.location.directory, allowedPaths: task.allowedPaths })
     let run: RunInfo
@@ -777,10 +803,15 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
       run = await store.createRun({ recordID: record.id, taskID: task.id, role, stage, model, sessionID: session.id, attempt: runs.filter(run => run.taskID === task.id && run.stage === stage).length + 1, status: 'active', startedAt: new Date().toISOString(), ...(role === 'reviewer' ? { evidenceIDs: (evidence ?? []).map(item => item.id) } : {}) })
       sessions.set(session.id, run)
       if (preBuildSnapshot) beforeSnapshots.set(run.id, preBuildSnapshot)
+      if (resumeRun) beforeSnapshots.delete(resumeRun.id)
       await changed(await store.write(record.id, record.revision, current => {
         const task = current.tasks.find(task => task.id === run.taskID)!
         task.owner = { role, sessionID: session.id }; task.status = 'running'; task.updatedAt = new Date().toISOString()
       }))
+      if (resumeRun && record.sessionID) {
+        const notice = modelRecoveryNotice(role, resumeRun.model, model)
+        sendSynthetic(record.sessionID, `model:${run.id}:resume`, notice.description, notice.text)
+      }
     } catch (failure) {
       sessions.delete(session.id)
       attachments.delete(session.id)
@@ -826,6 +857,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     void (async () => {
       let failed = false
       let timedOut = false
+      let interrupted = false
       let failureDetail = ''
       const recover = async (failed: unknown) => {
         const latest = await store.get(record.id)
@@ -838,26 +870,38 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
           return !files.length || found.capabilities.input.includes('image')
         })
         if (!recovered) return false
-        const selected = record.plannerSession!.previousModel!
+        const selected = fallback.model(session.id)!
+        const failedModel = run.model
         await store.updateRun(record.id, run.id, current => { current.model = selected })
         run.model = selected
         if ((await store.get(record.id)).phase !== 'running' || !sessions.has(session.id)) return false
+        if (record.sessionID) {
+          const notice = modelRecoveryNotice(role, failedModel, selected)
+          sendSynthetic(record.sessionID, `model:${run.id}:switch`, notice.description, notice.text)
+        }
         await ctx.session.prompt({ sessionID: session.id, text: `The previous model failed. Continue the existing task from the current workspace and conversation; inspect existing work first and do not repeat completed actions. All original permissions, file scope, verification and human approval requirements still apply.\n\n${verification}${prompt}`, ...(files.length ? { files } : {}) })
         await waitWorker(session.id, workerTimeoutMs)
-        if ((await ctx.session.get({ sessionID: session.id })).outcome === 'failed') throw new Error('Relay fallback model failed')
+        const outcome = (await ctx.session.get({ sessionID: session.id })).outcome
+        if (outcome === 'interrupted') { interrupted = true; return true }
+        if (outcome === 'failed') throw new Error('Relay fallback model failed')
         return true
       }
       try {
-        await ctx.session.prompt({ sessionID: session.id, text: verification + prompt, ...(files.length ? { files } : {}) })
+        await ctx.session.prompt({ sessionID: session.id, text: (resumeRun ? 'Continue the existing task and conversation after a model failure. Inspect existing work first; do not repeat completed actions. All original restrictions and approval gates still apply.\n\n' : '') + verification + prompt, ...(files.length ? { files } : {}) })
         await waitWorker(session.id, workerTimeoutMs)
         await recover(false)
-        if (/(?:^|[-_/])neon(?:$|[-_/])/i.test(model.id) && (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome === 'failed') throw new Error('Relay worker model failed')
+        if (!(await store.listRuns(record.id)).find(item => item.id === run.id)?.report) {
+          const outcome = (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome
+          if (outcome === 'interrupted') interrupted = true
+          if (outcome === 'failed') throw new Error('Relay worker model failed')
+        }
       } catch (failure) {
         if (!(failure instanceof WorkerTimeoutError)) {
           try { if (await recover(failure)) failure = undefined }
           catch (fallbackFailure) { failure = fallbackFailure }
         }
         if (!failure) { /* Fallback completed in the existing worker session. */ }
+        else if (isInterruption(failure)) interrupted = true
         else if (failure instanceof WorkerTimeoutError) {
           timedOut = true
           try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
@@ -868,20 +912,25 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
         }
         if (failure) console.error('Relay worker failed', run.id, failure)
       }
-      if (!failed && !timedOut) {
+      if (!failed && !timedOut && !interrupted) {
         const nudge = await serialize(record.id, () => recoveryNudge(run))
         if (nudge) {
           try {
             await ctx.session.prompt({ sessionID: session.id, text: nudge })
             await waitWorker(session.id, workerTimeoutMs)
             await recover(false)
-            if (/(?:^|[-_/])neon(?:$|[-_/])/i.test(model.id) && (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome === 'failed') throw new Error('Relay worker model failed')
+            if (!(await store.listRuns(record.id)).find(item => item.id === run.id)?.report) {
+              const outcome = (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome
+              if (outcome === 'interrupted') interrupted = true
+              if (outcome === 'failed') throw new Error('Relay worker model failed')
+            }
           } catch (failure) {
             if (!(failure instanceof WorkerTimeoutError)) {
               try { if (await recover(failure)) failure = undefined }
               catch (fallbackFailure) { failure = fallbackFailure }
             }
             if (!failure) { /* Fallback completed in the existing worker session. */ }
+            else if (isInterruption(failure)) interrupted = true
             else if (failure instanceof WorkerTimeoutError) {
               timedOut = true
               try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
@@ -894,7 +943,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
           }
         }
       }
-      await serialize(record.id, () => finish(run, failed, timedOut, failureDetail))
+      await serialize(record.id, () => finish(run, failed, timedOut, failureDetail, interrupted))
     })().catch(async failure => {
       const detail = summarizeError(failure)
       console.error('Relay worker settlement failed', run.id, failure)

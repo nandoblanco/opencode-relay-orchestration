@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Keep worker/explorer aborts, interrupted outcomes, and interrupted planner replacements separate from model-failure alerts. Scope planner stop deduplication to each manual recovery attempt so returning to an earlier model still reports a new failure.
+- Notify the parent chat when planner, builder, reviewer, or explorer recovery switches models or stops, naming models/variants, preserved progress, unchanged saved settings, and the next recovery command. Reuse deduplicated, failure-isolated `ctx.session.synthetic` delivery for planner/explorer alerts and worker stop details.
+- Generalize `src/fallback.ts` recovery to any failed model, preferring the parent's current selection before the captured starting model without changing saved role settings or looping through broken models.
+- Make `/relay --session-model` retain a newly selected replacement and preserve draft tasks, checks, variants, and approval gates; stop automatic planner retries after fallback is consumed.
+- Record optional `RunInfo.modelFailure` in the RPC schema and resume failed builder/reviewer stages in their existing sessions on a selected replacement, preserving successful earlier stages and completed tasks. Keep reviewer capability checks and child restrictions in force.
+- Add regression coverage for non-Neon failures, selected-model planning recovery, explorer fallback, and same-session builder/reviewer resumption.
+- Preserve model variants and fix-cycle counts during recovery; unblock failed stages before downstream pending work on resume, including reviewer failures after report submission.
+
 ## 1.2.0 (2026-12-01)
 
 - Automatically recover failed Neon planner, builder, reviewer, and explorer executions on the exact model captured at `/relay` start, preserving variant, session restrictions, and human approval gates. Check child failure outcomes before missing-report nudges, validate reviewer fallback capabilities, and stop after one fallback instead of looping.

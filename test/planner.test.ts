@@ -96,6 +96,8 @@ for (const plain of [false, true]) test(`session-model recovery preserves draft 
   await h.invoke('relay_plan_add', { tasks: ['Existing task'] })
   let record = (await h.store.list())[0]
   await h.store.updatePlanner(record.id, tracking => { tracking.previousModel = { providerID: 'test', id: 'original', variant: 'high' } })
+  const get = h.ctx.session.get
+  h.ctx.session.get = async input => ({ ...await get(input), model: { providerID: 'test', id: 'planner' } })
   const selected: unknown[] = []
   const switchModel = h.ctx.session.switchModel
   h.ctx.session.switchModel = async input => { selected.push(input.model); return switchModel(input) }
@@ -112,6 +114,23 @@ for (const plain of [false, true]) test(`session-model recovery preserves draft 
   await h.invoke('relay_plan_cancel', { reason: 'Test complete' })
   assert.deepEqual(h.switches, ['planner', 'original'])
 })
+for (const plain of [false, true]) for (const variantOnly of [false, true]) test(`session-model recovery honors a new selection instead of restoring startup, plain=${plain}, variantOnly=${variantOnly}`, async () => {
+  const h = await harness(false, true)
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Keep my draft' } })
+  await h.invoke('relay_plan_add', { tasks: ['Keep task'] })
+  const selected = variantOnly ? { providerID: 'test', id: 'planner', variant: 'low' } : { providerID: 'other', id: 'replacement', variant: 'high' }
+  const get = h.ctx.session.get
+  h.ctx.session.get = async input => ({ ...await get(input), model: selected })
+  if (plain) await h.sendPrompt('/relay --session-model')
+  else await h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } })
+  const record = (await h.store.list())[0]
+  assert.deepEqual(record.plannerSession!.model, selected)
+  assert.equal(record.plannerSession!.previousModel!.id, 'original')
+  assert.equal(record.tasks[0].title, 'Keep task')
+  assert.equal((h.ctx.options as any).roles.planner.id, 'planner')
+  await h.invoke('relay_plan_cancel', { reason: 'Test complete' })
+  assert.equal(h.switches.at(-1), selected.id)
+})
 test('plain session-model override creates a clean title without changing configured planner', async () => {
   const h = await harness(false, true)
   assert.match(await h.sendPrompt('/relay --session-model\nUse my current model'), /^Brainstorm and plan/)
@@ -127,12 +146,16 @@ for (const mode of ['missing-model', 'approved', 'pending', 'switch-failure']) t
   await h.command().execute({ sessionID: 'parent', prompt: { text: 'Recovery guards' } })
   await h.invoke('relay_plan_add', { tasks: ['Existing task'] })
   const record = (await h.store.list())[0]
-  if (mode === 'missing-model') await h.store.updatePlanner(record.id, tracking => { delete tracking.previousModel })
+  if (mode === 'missing-model') {
+    await h.store.updatePlanner(record.id, tracking => { delete tracking.previousModel })
+    const get = h.ctx.session.get
+    t.mock.method(h.ctx.session, 'get', async (input: Parameters<typeof get>[0]) => ({ ...await get(input), model: undefined }))
+  }
   if (mode === 'approved') await h.store.write(record.id, record.revision, current => { current.phase = 'approved' })
   if (mode === 'pending') { await h.invoke('relay_plan_submit'); await tick() }
   if (mode === 'switch-failure') t.mock.method(h.ctx.session, 'switchModel', async () => { throw Error('switch failed') })
   const before = await h.store.get(record.id)
-  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } }), mode === 'missing-model' ? /no captured starting model/ : mode === 'switch-failure' ? /switch failed/ : /requires a draft/)
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } }), mode === 'missing-model' ? /No different selected or captured starting model/ : mode === 'switch-failure' ? /switch failed/ : /requires a draft/)
   assert.deepEqual(await h.store.get(record.id), before)
   assert.equal(h.prompts.length, 1)
   if (mode === 'pending') { h.reject(); await tick() }
@@ -144,26 +167,35 @@ test('session-model recovery without a draft does not switch models or create re
   assert.deepEqual(h.prompts, [])
   assert.deepEqual(await h.store.list(), [])
 })
-for (const mode of ['success', 'missing', 'abort', 'timeout', 'neon']) test(`explorer ${mode}: read-only child, bounded wait and tokens`, async t => {
+for (const mode of ['success', 'missing', 'abort', 'timeout', 'neon', 'glm', 'abort-error', 'interrupted-outcome']) test(`explorer ${mode}: read-only child, bounded wait and tokens`, async t => {
   if (mode === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] })
   const store = createStore(memoryStorage(), { directory: '/project', projectID: 'project' }); const record = await store.create('Explore', 'parent')
   const tools = new Map<string, any>(); const children: any[] = []; const prompts: any[] = []; const interrupted: string[] = []; const controller = new AbortController()
   let explorerCommand: any
+  const notices: string[] = []
   const ctx = { command: { transform: async (edit: any) => { edit({ add: (value: any) => { explorerCommand = value } }); return { dispose: async () => {} } } }, tool: { transform: async (edit: any) => { edit({ add: (value: any) => tools.set(value.name, value) }); return { dispose: async () => {} } } },
     session: { create: async (input: any) => { children.push(input); return { id: 'explorer-child' } }, prompt: async (input: any) => { prompts.push(input) }, wait: async () => { if (mode !== 'success') await new Promise(() => {}) }, context: async () => [{ type: 'assistant', content: [{ type: 'text', text: 'old answer' }] }, { type: 'assistant', content: [{ type: 'text', text: 'x'.repeat(8100) }] }], get: async () => ({ tokens: { input: 10, output: 20, reasoning: 3, cache: { read: 4, write: 5 } } }), interrupt: async ({ sessionID }: any) => { interrupted.push(sessionID) } },
   } as unknown as Plugin.Context
   const switches: any[] = []
-  if (mode === 'neon') {
+  if (mode === 'abort-error' || mode === 'interrupted-outcome') {
+    t.mock.method(console, 'error', () => {})
+    t.mock.method(ctx.session, 'wait', async () => {})
+    if (mode === 'abort-error') t.mock.method(ctx.session, 'prompt', async () => { throw new DOMException('User interrupted', 'AbortError') })
+    const get = ctx.session.get
+    t.mock.method(ctx.session, 'get', async () => ({ ...await get({ sessionID: 'explorer-child' }), outcome: 'interrupted' }) as any)
+  }
+  if (mode === 'neon' || mode === 'glm') {
     await store.write(record.id, record.revision, current => { current.plannerSession = { previousModel: { providerID: 'other', id: 'starting', variant: 'high' }, tokensAtStart: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } })
     const get = ctx.session.get
     t.mock.method(ctx.session, 'get', async (input: any) => ({ ...await get(input), outcome: switches.length ? 'succeeded' : 'failed' }) as any)
     t.mock.method(ctx.session, 'wait', async () => {})
     ;(ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
   }
-  await registerPlanner(ctx, { store, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: id => id === 'worker', pending: () => false, explorer: mode === 'missing' ? undefined : { providerID: 'test', id: mode === 'neon' ? 'gemini-4-neon' : 'explore' }, requestPlan: async () => record })
+  await registerPlanner(ctx, { store, notifyAlert: (_session, _key, _description, text) => { notices.push(text) }, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: id => id === 'worker', pending: () => false, explorer: mode === 'missing' ? undefined : { providerID: 'test', id: mode === 'neon' ? 'gemini-4-neon' : 'explore' }, requestPlan: async () => record })
   const invoke = (name: string, sessionID = 'parent') => tools.get(name).execute({ question: 'Investigate read-only' }, { sessionID, signal: controller.signal })
   await assert.rejects(invoke('relay_explore', 'worker'), /workers and probes/)
   const work = invoke('relay_explore')
+  if (mode === 'abort-error' || mode === 'interrupted-outcome') void work.catch(() => {})
   if (mode === 'missing') { await assert.rejects(work, /No explorer model configured/); assert.equal(children.length, 0); return }
   await tick()
   assert.equal(children[0].parentID, 'parent'); assert.deepEqual(children[0].model, { providerID: 'test', id: mode === 'neon' ? 'gemini-4-neon' : 'explore' }); assert.equal(children[0].location.directory, '/project')
@@ -173,25 +205,32 @@ for (const mode of ['success', 'missing', 'abort', 'timeout', 'neon']) test(`exp
   await assert.rejects(explorerCommand.execute({ sessionID: 'explorer-child', prompt: { text: 'Must not create' } }), /workers and probes/)
   if (mode === 'abort') controller.abort()
   if (mode === 'timeout') t.mock.timers.tick(600000)
-  if (mode === 'success' || mode === 'neon') {
+  if (mode === 'success' || mode === 'neon' || mode === 'glm') {
     const result = await work; assert.equal(result.content.split('\n\nTokens:')[0].length, 8000); assert.match(result.content, /\(truncated\)/); assert.match(result.content, /Tokens: input 10, output 20, reasoning 3, cache read 4, cache write 5/); assert.match(prompts[0].text, /read-only/)
     assert.deepEqual(interrupted, [])
-    if (mode === 'neon') { assert.equal(prompts.length, 2); assert.deepEqual(switches, [{ sessionID: 'explorer-child', model: { providerID: 'other', id: 'starting', variant: 'high' } }]) }
-  } else { await assert.rejects(work, mode === 'abort' ? /Explorer interrupted/ : /timed out after 10 minutes/); assert.deepEqual(interrupted, ['explorer-child']) }
+    if (mode === 'neon' || mode === 'glm') { assert.equal(prompts.length, 2); assert.deepEqual(switches, [{ sessionID: 'explorer-child', model: { providerID: 'other', id: 'starting', variant: 'high' } }]) }
+    assert.equal(notices.length, mode === 'success' ? 0 : 1)
+    if (mode !== 'success') assert.match(notices[0], /explorer switched.*other\/starting \(high\)/)
+  } else { await assert.rejects(work, /abort|interrupt/.test(mode) ? /Explorer interrupted|Explorer could not complete/ : /timed out after 10 minutes/); assert.deepEqual(interrupted, ['explorer-child']) }
+  if (['abort', 'timeout', 'abort-error', 'interrupted-outcome'].includes(mode)) assert.equal(notices.length, 0)
 })
 for (const stage of ['prompt', 'wait', 'context', 'get']) test(`explorer ${stage} failure interrupts the child without leaking errors`, async t => {
   t.mock.method(console, 'error', () => {})
   const store = createStore(memoryStorage(), { directory: '/project', projectID: 'project' }); const record = await store.create('Explore', 'parent')
-  let tool: any; const interrupted: string[] = []
+  let tool: any; const interrupted: string[] = []; const notices: string[] = []
   const ctx = { command: { transform: async () => ({ dispose: async () => {} }) }, tool: { transform: async (edit: any) => { edit({ add: (value: any) => { if (value.name === 'relay_explore') tool = value } }); return { dispose: async () => {} } } }, session: {
     create: async () => ({ id: 'explorer-failure' }), prompt: async () => { if (stage === 'prompt') throw Error('private transport details') }, wait: async () => { if (stage === 'wait') throw Error('private wait details') }, context: async () => { if (stage === 'context') throw Error('private context details'); return [{ type: 'assistant', content: [{ type: 'text', text: 'Answer' }] }] }, get: async () => { throw Error('private token details') }, interrupt: async ({ sessionID }: any) => { interrupted.push(sessionID) },
   } } as unknown as Plugin.Context
-  await registerPlanner(ctx, { store, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: () => false, pending: () => false, explorer: { providerID: 'test', id: 'explore' }, requestPlan: async () => record })
+  await registerPlanner(ctx, { store, notifyAlert: (_session, _key, _description, text) => { notices.push(text) }, snapshot: record => record, changed: work => work, validateSession: async () => {}, cleanTitle: promptTitle, isWorker: () => false, pending: () => false, explorer: { providerID: 'test', id: 'explore' }, requestPlan: async () => record })
   await assert.rejects(tool.execute({ question: 'Read only' }, { sessionID: 'parent', signal: new AbortController().signal }), /Explorer could not complete\. Inspect its child session before retrying\./)
   assert.deepEqual(interrupted, ['explorer-failure'])
+  assert.equal(notices.length, 1)
+  assert.match(notices[0], /explorer stopped.*test\/explore/)
+  assert.match(notices[0], /retry relay_explore/)
+  assert.doesNotMatch(notices[0], /private/)
 })
 async function harness(staleStart = false, plannerModel = false, restoreFailure = false, roles?: Record<string, unknown>, directory = '/project') {
-  const storage = memoryStorage(); const tools = new Map<string, any>(); const prompts: any[] = []; const created: any[] = []
+  const storage = memoryStorage(); const tools = new Map<string, any>(); const prompts: any[] = []; const created: any[] = []; const synthetics: any[] = []
   const switches: string[] = []
   const permissions: any[] = []; const commands = new Map<string, any>(); const events: any[] = []
   let command: any; let handlers: any; let allow!: () => void; let reject!: (error: object) => void; let promptHook: any
@@ -209,16 +248,17 @@ async function harness(staleStart = false, plannerModel = false, restoreFailure 
     session: { hook: async (name: string, fn: any) => { if (name === 'prompt') promptHook = fn; return { dispose: async () => { if (name === 'prompt') promptHook = undefined } } }, update: async (input: any) => { if (input.permissions) permissions.splice(0, permissions.length, ...input.permissions) }, get: async () => ({ projectID: 'project', location: { directory }, permissions: structuredClone(permissions), model: { providerID: 'test', id: 'original' }, tokens: { input: prompts.length * 10, output: prompts.length * 2, reasoning: 0, cache: { read: prompts.length * 3, write: 0 } } }), switchModel: async ({ model }: any) => { switches.push(model.id); if (restoreFailure && model.id === 'original') throw Error('restore failed') }, prompt: async (input: any) => { prompts.push(input) }, create: async (input: any) => { const id = `child-${created.length}`; created.push({ ...input, id }); return { id } }, wait: async () => new Promise(() => {}), interrupt: async () => {} },
   } as unknown as Plugin.Context
   const hooks = new Map<string, any>()
+  ;(ctx.session as any).synthetic = async (input: any) => { synthetics.push(input) }
   const hook = ctx.session.hook
   ;(ctx.session as any).hook = async (name: string, fn: any) => { hooks.set(name, fn); return hook(name as any, fn) }
   const dispose = await setup(ctx)
   const context = { error: (type: string, message: string) => ({ type, message }) }
   const store = createStore(storage, { directory, projectID: 'project' })
-  return { hooks, ctx, storage, commands, permissions, events, dispose, store, tools, prompts, created, switches, command: () => command, sendPrompt: async (text: string, sessionID = 'parent') => { const input = { sessionID, prompt: { text } }; await promptHook(input); return input.prompt.text }, call: (name: string, input: object) => handlers[name](input, context), invoke: (name: string, input = {}, sessionID = 'parent') => tools.get(name).execute(input, { sessionID }), allow: () => allow(), reject: () => reject({ _tag: 'Permission.DeclinedError' }) }
+  return { hooks, ctx, synthetics, storage, commands, permissions, events, dispose, store, tools, prompts, created, switches, command: () => command, sendPrompt: async (text: string, sessionID = 'parent') => { const input = { sessionID, prompt: { text } }; await promptHook(input); return input.prompt.text }, call: (name: string, input: object) => handlers[name](input, context), invoke: (name: string, input = {}, sessionID = 'parent') => tools.get(name).execute(input, { sessionID }), allow: () => allow(), reject: () => reject({ _tag: 'Permission.DeclinedError' }) }
 }
-test('Neon planner retry falls back after failed execution without repeating plan tools', async t => {
+for (const id of ['gemini-4-neon', 'glm-5.3-flash']) test(`${id} planner retry falls back after failed execution without repeating plan tools`, async t => {
   const h = await harness()
-  const neon = { providerID: 'test', id: 'gemini-4-neon', variant: 'high' }
+  const neon = { providerID: 'test', id, variant: 'high' }
   await h.storage.set('relay/config', { version: 1, roles: { planner: neon }, updatedAt: 'now' })
   await h.command().execute({ sessionID: 'parent', prompt: { text: 'Fallback test' } })
   const get = h.ctx.session.get
@@ -228,12 +268,94 @@ test('Neon planner retry falls back after failed execution without repeating pla
   await h.hooks.get('retry')(input)
   for (let i = 0; i < 20 && h.prompts.length < 2; i++) await tick()
   assert.deepEqual(input.decision, { retry: false })
-  assert.deepEqual(h.switches, ['gemini-4-neon', 'original'])
+  assert.deepEqual(h.switches, [id, 'original'])
+  assert.ok(h.synthetics.some(notice => notice.sessionID === 'parent' && /planner.*switched/.test(notice.text) && notice.text.includes(`test/${id} (high)`) && notice.text.includes('test/original')))
   assert.match(h.prompts[1].text, /Preserve user decisions and existing tasks/)
   assert.equal((await h.store.list())[0].tasks.length, 0)
+  for (let i = 0; i < 20 && !h.synthetics.some(notice => /planner stopped/.test(notice.text)); i++) await tick()
+  assert.equal(h.synthetics.filter(notice => /planner stopped/.test(notice.text)).length, 1)
+  assert.match(h.synthetics.find(notice => /planner stopped/.test(notice.text)).text, /test\/original/)
   await h.hooks.get('retry')(input)
   await tick()
   assert.equal(h.prompts.length, 2)
+  await h.dispose()
+})
+test('planner with no different model announces stop without sending another prompt', async t => {
+  const h = await harness()
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'No replacement available' } })
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: Parameters<typeof get>[0]) => ({ ...await get(input), outcome: 'failed' }) as any)
+  t.mock.method(h.ctx.session, 'wait', async () => {})
+  const input: any = { sessionID: 'parent', model: { providerID: 'test', id: 'original' }, decision: { retry: true } }
+  await h.hooks.get('retry')(input)
+  for (let i = 0; i < 20 && !h.synthetics.length; i++) await tick()
+  assert.equal(h.prompts.length, 1)
+  assert.equal(h.synthetics.length, 1)
+  assert.match(h.synthetics[0].text, /planner stopped on test\/original/)
+  assert.match(h.synthetics[0].text, /\/relay --session-model/)
+  await h.hooks.get('retry')(input)
+  for (let i = 0; i < 10; i++) await tick()
+  assert.equal(h.synthetics.length, 1)
+  await h.dispose()
+})
+test('planner replacement failure notifies the parent with a recovery command and no transport details', async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness(false, true)
+  t.mock.method(h.ctx.session, 'prompt', async () => { throw Error('private transport details') })
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: 'Fail both models' } }), /draft was retained/)
+  const notices = h.synthetics.filter(notice => /planner.*stopped/.test(notice.text))
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].text, /test\/original/)
+  assert.match(notices[0].text, /\/relay --session-model/)
+  assert.match(notices[0].text, /Saved role settings.*unchanged/)
+  assert.doesNotMatch(notices[0].text, /private transport/)
+  await h.dispose()
+})
+test('failed notification delivery does not block planner model recovery', async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness(false, true)
+  t.mock.method(h.ctx.session, 'synthetic', async () => { throw Error('parent unavailable') })
+  const prompt = h.ctx.session.prompt
+  let attempts = 0
+  t.mock.method(h.ctx.session, 'prompt', async (input: Parameters<typeof prompt>[0]) => { if (!attempts++) throw Error('model failed'); return prompt(input) })
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Continue despite alert failure' } })
+  assert.equal(attempts, 2)
+  assert.deepEqual(h.switches, ['planner', 'original'])
+  assert.equal((await h.store.list())[0].phase, 'draft')
+  await h.dispose()
+})
+test('planner user interruption does not announce a stopped model', async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness(false, true)
+  t.mock.method(h.ctx.session, 'prompt', async () => { throw Error('user interrupted execution') })
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: 'Stop this turn' } }), /draft was retained/)
+  assert.equal(h.synthetics.length, 0)
+  await h.dispose()
+})
+test('planner replacement interruption does not announce a stopped model', async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness(false, true)
+  let attempts = 0
+  t.mock.method(h.ctx.session, 'prompt', async () => { if (!attempts++) throw Error('model failed'); throw new DOMException('User interrupted', 'AbortError') })
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: 'Interrupt replacement' } }), /draft was retained/)
+  assert.equal(h.synthetics.filter(notice => /planner stopped/.test(notice.text)).length, 0)
+  assert.equal(h.synthetics.filter(notice => /planner switched/.test(notice.text)).length, 1)
+  await h.dispose()
+})
+test('planner returning to an earlier model announces its new stopped attempt', async t => {
+  t.mock.method(console, 'error', () => {})
+  const h = await harness()
+  let selected = { providerID: 'test', id: 'original' }
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: Parameters<typeof get>[0]) => ({ ...await get(input), model: selected }) as any)
+  t.mock.method(h.ctx.session, 'prompt', async () => { throw Error('model failed') })
+  await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: 'First failure' } }), /draft was retained/)
+  for (const id of ['replacement', 'original']) {
+    selected = { providerID: 'test', id }
+    await assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: '--session-model' } }), /draft was retained/)
+  }
+  assert.equal(h.synthetics.filter(notice => /planner stopped on test\/original/.test(notice.text)).length, 2)
+  assert.match(h.synthetics.at(-1).text, /planner stopped on test\/original/)
   await h.dispose()
 })
 test('configure command facts and permission denial preserve storage; allow round-trips global JSON', async t => {
@@ -452,11 +574,12 @@ test('concurrent prompt failure and cancellation restore exactly once', async t 
   const switchModel = h.ctx.session.switchModel
   t.mock.method(h.ctx.session, 'switchModel', async (input: Parameters<typeof switchModel>[0]) => { await switchModel(input); if (input.model.id === 'original') await new Promise<void>(resolve => { release = resolve }) })
   t.mock.method(h.ctx.session, 'prompt', async () => { throw Error('prompt failed') })
-  const command = assert.rejects(h.command().execute({ sessionID: 'parent', prompt: { text: 'Concurrent restore' } }), /Could not start/)
+  const command = h.command().execute({ sessionID: 'parent', prompt: { text: 'Concurrent restore' } })
   await tick()
   const record = (await h.store.list())[0]
   const cancelled = h.call('mutate', { recordID: record.id, expectedRevision: record.revision, op: { type: 'cancel' } })
   await tick(); release(); await Promise.all([command, cancelled])
+  assert.equal((await h.store.list())[0].phase, 'cancelled')
   assert.deepEqual(h.switches, ['planner', 'original'])
 })
 for (const mode of ['reject', 'timeout']) test(`terminal planner token capture ${mode} renders unavailable`, async t => {

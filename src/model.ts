@@ -27,6 +27,7 @@ export type RunInfo = {
   status: 'active' | 'reported' | 'failed' | 'interrupted' | 'cancelled'; report?: BuildReport | ReviewReport
   startedAt: string; endedAt?: string; durationMs?: number
   evidenceIDs?: string[]
+  modelFailure?: boolean
   tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
 }
 export const transitions = { start: ['draft', 'approved'], interrupt: ['running'], resume: ['interrupted'], complete: ['running'], cancel: ['draft', 'approved', 'running', 'interrupted'] } satisfies Record<string, Phase[]>

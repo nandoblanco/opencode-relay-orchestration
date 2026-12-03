@@ -270,7 +270,7 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
       return changed
     },
     async mutate(id: string, revision: number, op: Op) {
-      const runs = op.type === 'addCheck' || op.type === 'updateCheck' ? await listRuns(id).catch(() => []) : []
+      const runs = op.type === 'addCheck' || op.type === 'updateCheck' ? await listRuns(id).catch(() => []) : op.type === 'resume' || op.type === 'retryTasks' ? await listRuns(id) : []
       return write(id, revision, record => {
         if (record.phase === 'completed' || record.phase === 'cancelled') throw new StoreError('invalid_op')
         if (op.type === 'addCheck' || op.type === 'updateCheck' || op.type === 'removeCheck') {
@@ -378,7 +378,7 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
           if (!targets.length) throw new StoreError('invalid_op')
           const now = new Date().toISOString()
           for (const task of targets) {
-            task.status = 'pending'; task.fixCycles = 0; delete task.owner
+            task.status = 'pending'; if (!runs.findLast(run => run.taskID === task.id)?.modelFailure) task.fixCycles = 0; delete task.owner
             if (hint) task.retryHint = hint
             else delete task.retryHint
             task.updatedAt = now
@@ -398,12 +398,12 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
           if (action === 'complete' && (!record.tasks.length || !record.tasks.every(task => task.status === 'completed'))) throw new StoreError('invalid_op')
           if (['complete'].includes(action)) throw new StoreError('approval_required')
           const shouldUnblock = action === 'start' || (action === 'resume' && !record.tasks.some(task => task.status === 'pending' || task.status === 'running'))
-          if (shouldUnblock) {
-            const blocked = record.tasks.filter(task => task.status === 'blocked')
+          if (shouldUnblock || action === 'resume') {
+            const blocked = record.tasks.filter(task => task.status === 'blocked' && (shouldUnblock || runs.findLast(run => run.taskID === task.id)?.modelFailure))
             if (blocked.length) {
               const now = new Date().toISOString()
               for (const task of blocked) {
-                task.status = 'pending'; task.fixCycles = 0; delete task.owner; task.updatedAt = now
+                task.status = 'pending'; if (!runs.findLast(run => run.taskID === task.id)?.modelFailure) task.fixCycles = 0; delete task.owner; task.updatedAt = now
               }
             }
           }

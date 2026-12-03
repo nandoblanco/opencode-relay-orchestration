@@ -1,5 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
-import { createFallback } from './fallback.ts'
+import { createFallback, recoveryModel, modelRecoveryNotice, isInterruption } from './fallback.ts'
 import { Tool } from '@opencode/schema/tool'
 import { randomUUID } from 'node:crypto'
 import { createStore, StoreError, validateCheck } from './store.ts'
@@ -57,6 +57,7 @@ type Planner = {
   explorer?: ModelRef
   model?: ModelRef
   restore?(record: RecordInfo): Promise<RecordInfo>
+  notifyAlert?(sessionID: string, dedupeKey: string, description: string, text: string): void
   config?(): Promise<EffectiveConfig>
   configure?(input: ConfigInput, sessionID: string): Promise<string>
   create?(title: string, sessionID?: string): Promise<RecordInfo>
@@ -75,6 +76,12 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
   const recovering = new Set<string>()
   const creating = new Set<string>()
   const explorers = new Set<string>()
+  const modelAttempts = new Map<string, string>()
+  function notifyModel(record: RecordInfo, role: 'planner' | 'explorer', from: ModelRef | undefined, to?: ModelRef, key = `${record.id}:${modelAttempts.get(record.id) ?? 'initial'}`) {
+    if (!record.sessionID) return
+    const notice = modelRecoveryNotice(role, from, to)
+    planner.notifyAlert?.(record.sessionID, `model:${role}:${key}:${to ? 'switch' : 'stop'}:${JSON.stringify([from, to])}`, notice.description, notice.text)
+  }
   function permitted(sessionID: string) {
     if (planner.isWorker(sessionID) || explorers.has(sessionID)) throw new Tool.Error({ message: 'Relay workers and probes, including explorers, cannot use planner commands or tools.' })
   }
@@ -124,8 +131,9 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
         if (switched && session.model) try { await ctx.session.switchModel({ sessionID, model: session.model }) } catch (restoreFailure) { console.error('Relay planner model restore after create failure failed', restoreFailure) }
         throw failure
       }
+      if (plannerModel && !switched && session.model) notifyModel(record, 'planner', plannerModel, session.model)
       const exploreGuide = configured.models.explorer && configured.explorer !== false ? 'Call relay_explore for codebase questions before adding tasks. Read files directly only when the path is already known. ' : ''
-      if (model) fallback.track(sessionID, model, session.model)
+      if (model) fallback.track(sessionID, model, session.model, sessionID)
       const autoStartGuide = configured.autoStart === false ? 'Approval saves the plan without starting work. Work starts only when the user chooses Start in the panel or TUI.' : 'Approval will start the approved tasks automatically; rejection or withdrawal will not.'
       const planBody = `Keep tasks small and focused (1 focused concern / 1-2 files per task when practical, targeting ~5-10 minutes of builder work) with repo-relative allowedPaths, and state explicit non-goals and scope boundaries on heuristic, parser, or checker tasks so reviewers enforce the intended ceiling. Never bundle an entire multi-feature milestone or phase into one task: split large milestones into atomic sequential tasks (for example, schema/data layer -> server/API logic -> UI view -> cross-task integration/e2e suite) unless the user explicitly asks for coarse milestone-sized tasks. Co-locate unit and regression tests with behavior-change tasks and include matching test paths (such as tests/** or test/**) in allowedPaths instead of splitting regression tests into a later task while locking out test edits on the behavior task; reserve separate later test tasks only for cross-task integration/e2e suites after behavior tasks include their own unit tests. Playwright screenshots apply only when a task modifies rendered browser/webview HTML, CSS, or DOM markup (never for native host API calls like VS Code vscode.window.showWarningMessage/showErrorMessage/showQuickPick, CLI prompts, or backend/logic edits, even inside mixed files like extension.js); explicitly note in task descriptions when no rendered web UI changed so reviewers do not require screenshots. For rendered UI changes, default saved Playwright screenshots strictly to the configured effective widths (${configured.widths.join(', ')}) unless the user explicitly asks for additional screenshot widths. Separate viewport assertions from saved screenshots: verification scripts may assert layout, overflow, and contrast across any extra widths or themes, but default saved PNGs across all Playwright checks in a plan must stay comfortably under Relay screenshot caps (max ${MAX_SCREENSHOT_COUNT} PNGs / ${Math.round(MAX_SCREENSHOT_BYTES / (1024 * 1024))} MiB per check, ${MAX_REVIEW_SCREENSHOTS} PNGs / ${Math.round(MAX_REVIEW_SCREENSHOT_BYTES / (1024 * 1024))} MiB combined per review) by saving representative changed-view screenshots and keeping full per-script width x theme galleries opt-in via --matrix or --all. Never write task descriptions that demand a default screenshot matrix whose total PNG count would exceed ${MAX_SCREENSHOT_COUNT} per check or ${MAX_REVIEW_SCREENSHOTS} combined across a review. Verification checks default to scope "task" (run after every task); set scope: "final" for checks that should run once on the final task before sign-off (for example, when splitting UI edits from cross-task e2e/visual verification updates or running an expensive full suite). Keep deferred scope: "final" checks limited to commands whose CLI flags are verified (or run a read-only check before submitting if unsure). For checks targeting a subdirectory in multi-package workspaces, set repo-relative cwd on the check instead of using --prefix or cd workarounds. Set preflight: true only on task-scoped read-only precondition/invariant checks that must already pass before build 1 (omit preflight for test-first tasks where tests start red). Keep task-scoped checks green after every task. Do not edit files, execute implementation commands, delegate, approve, sign off, or start work yourself. Use relay_plan_add to add concrete tasks (strings or {title, allowedPaths} with repo-relative paths/globs to restrict builder file edits) and verification checks (name, command, optional repo-relative cwd, adapter, policy, optional scope "task"|"final", optional preflight boolean for task-scoped checks, reason/screenshotDir when needed). Then call relay_plan_submit exactly once to request human approval. Only the user approves in the host permission prompt. ${autoStartGuide} Use relay_status to inspect the current record. Stop after submitting and tell the user approval is pending.`
       const plannerPrompt = configured.brainstormFirst !== false
@@ -170,11 +178,15 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
       if (override && !override[1]?.trim()) {
         const record = await current(sessionID)
         if (record.phase !== 'draft' || planner.pending(record.id)) throw new Tool.Error({ message: 'Session-model recovery requires a draft with no pending approval. Withdraw approval first if needed.' })
-        const model = record.plannerSession?.previousModel
-        if (!model) throw new Tool.Error({ message: 'This draft has no captured starting model. Select a model manually to continue planning.' })
+        const model = await recoveryModel(ctx, sessionID, record.plannerSession?.model, record.plannerSession?.previousModel)
+        if (!model) throw new Tool.Error({ message: 'No different selected or captured starting model is available. Select another model, then run /relay --session-model.' })
         await ctx.session.switchModel({ sessionID, model })
+        fallback.track(sessionID, model, undefined, sessionID)
+        if (modelAttempts.size >= 1000) modelAttempts.delete(modelAttempts.keys().next().value!)
+        modelAttempts.set(record.id, randomUUID())
         const recovered = await planner.changed(planner.store.updatePlanner(record.id, tracking => { tracking.model = model; tracking.restoredAt = new Date().toISOString() }))
-        return { record: recovered, text: `Continue brainstorming and planning Relay draft ${record.id} on its captured starting model (${model.providerID}/${model.id}${model.variant ? `, variant ${model.variant}` : ''}). The configured planner was bypassed at the user's request; do not switch back to it. Preserve the existing conversation, user decisions, tasks, and checks. Call relay_status to inspect the draft before changing it; do not duplicate existing tasks or checks. If direction is not confirmed, continue brainstorm alignment using the question tool and wait for the user. Otherwise finish the plan with relay_plan_add and call relay_plan_submit exactly once to request human approval. Do not implement, delegate, approve, sign off, or start work yourself.` }
+        notifyModel(recovered, 'planner', record.plannerSession?.model, model, `${record.id}:${recovered.revision}`)
+        return { record: recovered, text: `Continue brainstorming and planning Relay draft ${record.id} on the recovery model (${model.providerID}/${model.id}${model.variant ? `, variant ${model.variant}` : ''}). The configured planner was bypassed at the user's request; do not switch back to it. Preserve the existing conversation, user decisions, tasks, and checks. Call relay_status to inspect the draft before changing it; do not duplicate existing tasks or checks. If direction is not confirmed, continue brainstorm alignment using the question tool and wait for the user. Otherwise finish the plan with relay_plan_add and call relay_plan_submit exactly once to request human approval. Do not implement, delegate, approve, sign off, or start work yourself.` }
       }
       const { record, plannerPrompt } = await startRelayDraft(sessionID, override ? override[1] : args, !!override)
       return { text: plannerPrompt, record }
@@ -488,25 +500,33 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
     return { text: `Relay command /relay-probe-image was executed by the user. Reply concisely with the image probe result below. Do not edit files, run commands, or call tools.\n\n${text}` }
   }
   const retryHook = ctx.session?.hook ? await ctx.session.hook('retry', async input => {
-    if (recovering.has(input.sessionID) || !/(?:^|[-_/])neon(?:$|[-_/])/i.test(input.model.id)) return
+    if (recovering.has(input.sessionID)) { input.decision = { retry: false }; return }
     const record = (await planner.store.list()).find(record => record.sessionID === input.sessionID && record.phase === 'draft')
-    if (!record?.plannerSession?.previousModel || planner.pending(record.id)) return
-    const previous = record.plannerSession.previousModel
+    if (!record?.plannerSession || planner.pending(record.id)) return
     if (!record.plannerSession.model || record.plannerSession.model.id !== input.model.id || record.plannerSession.model.providerID !== input.model.providerID) return
-    if (previous.providerID === input.model.providerID && previous.id === input.model.id) return
     input.decision = { retry: false }
     recovering.add(input.sessionID)
-    fallback.track(input.sessionID, record.plannerSession.model, previous)
     void (async () => {
       await ctx.session.wait({ sessionID: input.sessionID })
       const latest = await planner.store.get(record.id)
       if (latest.phase !== 'draft' || planner.pending(record.id)) return
-      if (!await fallback.recover(input.sessionID)) return
+      if (!await fallback.recover(input.sessionID)) {
+        if ((await ctx.session.get({ sessionID: input.sessionID })).outcome !== 'interrupted') notifyModel(latest, 'planner', latest.plannerSession?.model)
+        return
+      }
+      const selected = fallback.model(input.sessionID)!
       if ((await planner.store.get(record.id)).phase !== 'draft' || planner.pending(record.id)) return
-      await planner.changed(planner.store.updatePlanner(record.id, tracking => { tracking.model = previous; tracking.restoredAt = new Date().toISOString() }))
+      await planner.changed(planner.store.updatePlanner(record.id, tracking => { tracking.model = selected; tracking.restoredAt = new Date().toISOString() }))
       if ((await planner.store.get(record.id)).phase !== 'draft') return
-      await ctx.session.prompt({ sessionID: input.sessionID, text: `Neon failed. Continue this Relay draft on its captured starting model. Preserve user decisions and existing tasks/checks; call relay_status first and do not duplicate work. Continue brainstorming if direction is not confirmed. Do not implement, approve or sign off; request human approval through relay_plan_submit only when ready.` })
-    })().catch(failure => console.error('Relay automatic planner fallback failed', record.id, failure)).finally(() => recovering.delete(input.sessionID))
+      notifyModel(latest, 'planner', latest.plannerSession?.model, selected)
+      await ctx.session.prompt({ sessionID: input.sessionID, text: `The previous model failed. Continue this Relay draft on the recovery model. Preserve user decisions and existing tasks/checks; call relay_status first and do not duplicate work. Continue brainstorming if direction is not confirmed. Do not implement, approve or sign off; request human approval through relay_plan_submit only when ready.` })
+      const finished = await planner.store.get(record.id)
+      if (finished.phase === 'draft' && !planner.pending(finished.id) && (await ctx.session.get({ sessionID: input.sessionID })).outcome === 'failed') notifyModel(finished, 'planner', selected)
+    })().catch(async failure => {
+      console.error('Relay automatic planner fallback failed', record.id, failure)
+      const latest = await planner.store.get(record.id)
+      if (latest.phase === 'draft' && !planner.pending(latest.id) && !isInterruption(failure)) notifyModel(latest, 'planner', fallback.model(input.sessionID) ?? latest.plannerSession?.model)
+    }).catch(failure => console.error('Relay planner failure notification failed', record.id, failure)).finally(() => recovering.delete(input.sessionID))
   }) : undefined
   const promptHook = ctx.session?.hook ? await ctx.session.hook('prompt', async input => {
     const parsed = parsePlainRelayCommand(input.prompt.text)
@@ -528,17 +548,22 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
             } catch (failure) {
               if (recovering.has(input.sessionID)) return
               const latest = result.record ? await planner.store.get(result.record.id) : undefined
-              if (latest?.phase === 'draft' && !planner.pending(latest.id) && await fallback.recover(input.sessionID, failure)) {
-                const model = latest.plannerSession!.previousModel!
-                await planner.changed(planner.store.updatePlanner(latest.id, tracking => { tracking.model = model; tracking.restoredAt = new Date().toISOString() }))
-                if ((await planner.store.get(latest.id)).phase !== 'draft') return
-                await ctx.session.prompt({ sessionID: input.sessionID, delivery: input.delivery, text: result.text,
-                  ...(input.prompt.files ? { files: input.prompt.files } : {}), ...(input.prompt.agents ? { agents: input.prompt.agents } : {}), ...(input.prompt.skills ? { skills: input.prompt.skills } : {}) })
-                return
-              }
+              try {
+                if (latest?.phase === 'draft' && !planner.pending(latest.id) && await fallback.recover(input.sessionID, failure, async model => {
+                  await planner.changed(planner.store.updatePlanner(latest.id, tracking => { tracking.model = model; tracking.restoredAt = new Date().toISOString() }))
+                  return (await planner.store.get(latest.id)).phase === 'draft' && !planner.pending(latest.id)
+                })) {
+                  if ((await planner.store.get(latest.id)).phase !== 'draft') return
+                  notifyModel(latest, 'planner', latest.plannerSession?.model, fallback.model(input.sessionID))
+                  await ctx.session.prompt({ sessionID: input.sessionID, delivery: input.delivery, text: result.text,
+                    ...(input.prompt.files ? { files: input.prompt.files } : {}), ...(input.prompt.agents ? { agents: input.prompt.agents } : {}), ...(input.prompt.skills ? { skills: input.prompt.skills } : {}) })
+                  return
+                }
+              } catch (fallbackFailure) { failure = fallbackFailure; console.error('Relay planner fallback failed', result.record?.id, fallbackFailure) }
+              if (result.record && !isInterruption(failure) && (await planner.store.get(result.record.id)).phase === 'draft') notifyModel(result.record, 'planner', fallback.model(input.sessionID) ?? latest?.plannerSession?.model)
               if (result.record) await planner.restore?.(result.record)
               console.error('Relay planner prompt failed', result.record?.id, failure)
-              throw new Tool.Error({ message: 'Could not start the Relay planner. The draft was retained and model restoration was attempted. Run /relay --session-model to continue the draft on its captured starting model, or cancel the draft before retrying /relay.' })
+              throw new Tool.Error({ message: 'Could not start the Relay planner. The draft was retained and model restoration was attempted. Select a working model and run /relay --session-model to continue the draft, or cancel the draft before retrying /relay.' })
             }
             return
           }
@@ -576,7 +601,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
         const child = await ctx.session.create({ parentID: context.sessionID, title: `Relay explore: ${planner.cleanTitle(input.question, 80)}`, model: explorer, location: { directory: record.location.directory },
           permissions: [...[...EDIT_ACTIONS, 'shell', 'subagent', 'question', 'relay.approve', 'relay.signoff', 'relay.verify', 'relay.configure', ...plannerTools, 'relay_report'].map(action => ({ action, resource: '*', effect: 'deny' as const })), ...workerApiDenials] })
         explorers.add(child.id)
-        fallback.track(child.id, explorer, record.plannerSession?.previousModel)
+        fallback.track(child.id, explorer, record.plannerSession?.previousModel, context.sessionID)
         let stopped = false; let timer: ReturnType<typeof setTimeout> | undefined; let abort = () => {}
         const interrupt = () => { void ctx.session.interrupt({ sessionID: child.id }).catch(failure => console.error('Relay explorer interrupt failed', child.id, failure)) }
         const stop = (message: string) => { stopped = true; interrupt(); return new Tool.Error({ message }) }
@@ -595,6 +620,7 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
             catch (failure) {
               if (stopped || !await fallback.recover(child.id, failure)) throw failure
               if (stopped) throw new Tool.Error({ message: 'Explorer interrupted.' })
+              notifyModel(record, 'explorer', explorer, fallback.model(child.id), child.id)
               await ctx.session.prompt({ sessionID: child.id, text: question })
             }
             if (stopped) throw new Tool.Error({ message: 'Explorer interrupted.' })
@@ -602,12 +628,15 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
             if (stopped) throw new Tool.Error({ message: 'Explorer interrupted.' })
             if (await fallback.recover(child.id)) {
               if (stopped) throw new Tool.Error({ message: 'Explorer interrupted.' })
+              notifyModel(record, 'explorer', explorer, fallback.model(child.id), child.id)
               await ctx.session.prompt({ sessionID: child.id, text: `The previous model failed. Continue the existing read-only investigation and return findings as text. All original restrictions still apply.\n\n${input.question}` })
               await ctx.session.wait({ sessionID: child.id })
               if (stopped) throw new Tool.Error({ message: 'Explorer interrupted.' })
               if ((await ctx.session.get({ sessionID: child.id })).outcome === 'failed') throw new Tool.Error({ message: 'Explorer fallback model failed.' })
             }
-            if (/(?:^|[-_/])neon(?:$|[-_/])/i.test(explorer.id) && (await ctx.session.get({ sessionID: child.id })).outcome === 'failed') throw new Tool.Error({ message: 'Explorer model failed. No result was recorded.' })
+            const outcome = (await ctx.session.get({ sessionID: child.id })).outcome
+            if (outcome === 'interrupted') throw stop('Explorer interrupted. No result was recorded.')
+            if (outcome === 'failed') throw new Tool.Error({ message: 'Explorer model failed. Select a working model and retry relay_explore. No result was recorded.' })
             const messages = await ctx.session.context({ sessionID: child.id })
             const answer = messages.findLast(message => message.type === 'assistant')
             const text = answer?.type === 'assistant' ? answer.content.filter(part => part.type === 'text').map(part => part.text).join('\n').trim() : ''
@@ -619,7 +648,10 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
           }
           return await Promise.race([cancelled, work()])
         } catch (failure) {
-          if (!stopped) interrupt()
+          if (!stopped) {
+            interrupt()
+            if (!isInterruption(failure)) notifyModel(record, 'explorer', fallback.model(child.id) ?? explorer, undefined, child.id)
+          }
           if (failure instanceof Tool.Error) throw failure
           console.error('Relay explorer failed', child.id, failure)
           throw new Tool.Error({ message: 'Explorer could not complete. Inspect its child session before retrying.' })
@@ -666,5 +698,5 @@ export async function registerPlanner(ctx: Plugin.Context, planner: Planner) {
     editor.add({ name: 'relay_status', description: 'Read this session’s Relay record, pending approval and latest outcome.', input: { type: 'object', properties: {}, additionalProperties: false },
       execute: async (_, context) => readable(async () => { const record = planner.snapshot(await current(context.sessionID, true)); const config = await planner.config?.(); return [config ? [configSummary(config), ...roles.map(role => `${role}: ${config.models[role] ? `${config.models[role]!.providerID}/${config.models[role]!.id}${config.models[role]!.variant ? ` (${config.models[role]!.variant})` : ''}` : 'not configured'}`)].join('\n') : '', renderStatus(record, await planner.store.listRuns(record.id), await planner.store.listEvidence(record.id)), pendingMessage(record), approvalMessage(record)].filter(Boolean).join('\n\n') }) })
   })
-  return { dispose: async () => { await retryHook?.dispose(); await promptHook?.dispose(); await commands.dispose(); await tools.dispose() } }
+  return { dispose: async () => { modelAttempts.clear(); await retryHook?.dispose(); await promptHook?.dispose(); await commands.dispose(); await tools.dispose() } }
 }

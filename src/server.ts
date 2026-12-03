@@ -632,6 +632,7 @@ export async function setup(ctx: Context, adapter = { preflight, runCheck }) {
   })
   const command = await registerPlanner(ctx, {
     store, snapshot, changed,
+    notifyAlert: orchestrator.notifyAlert,
     create: createRecord,
     mutate: (record, op) => mutate({ recordID: record.id, expectedRevision: record.revision, op }),
     cancel: (record, cancelReason) => mutate({ recordID: record.id, expectedRevision: record.revision, op: { type: 'cancel', ...(record.phase === 'draft' && cancelReason ? { cancelReason } : {}) } }),
