@@ -763,6 +763,37 @@
   color: var(--relay-muted);
 }
 
+.relay-audit-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.relay-session-link-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+}
+
+.relay-session-link {
+  color: var(--relay-accent);
+  font-size: 0.75rem;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+  overflow-wrap: anywhere;
+}
+
+.relay-session-link:hover {
+  color: var(--relay-fg);
+}
+
+.relay-session-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 0.25rem;
+}
+
 /* Role configuration (compact bottom grid) */
 .relay-config-section {
   display: flex;

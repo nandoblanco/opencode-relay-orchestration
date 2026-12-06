@@ -6,7 +6,7 @@ import { recordView, visibleError, approvalMessage, pendingMessage, signOffMessa
 import css from './gui.css?inline'
 import { formatTimeout, type ConfigReport, type RoleCheck } from './config.ts'
 import { checkView, evidenceView, canRecordManual, evidenceTitle } from './view.ts'
-import { auditSummary } from './report.ts'
+import { auditSummary, reportSessions, sessionDeepLink, SESSION_LINK_NOTE } from './report.ts'
 
 function roleState(role: RoleCheck) {
   if (role.errors.length || role.image === 'failed' || role.image === 'error') return 'invalid'
@@ -57,8 +57,20 @@ export function RelayPanel(props: { ctx: PluginContext }) {
   const [audit, setAudit] = createSignal<string[]>([])
   const [auditError, setAuditError] = createSignal('')
   const [exportStatus, setExportStatus] = createSignal('')
+  const [copiedLink, setCopiedLink] = createSignal('')
   const [exportBusy, setExportBusy] = createSignal(false)
   let auditDetails: HTMLDetailsElement | undefined
+  const auditSessions = createMemo(() => record() ? reportSessions(record()!, runs()) : [])
+  async function copySessionLink(link: string) {
+    const key = props.ctx.sessions.current()?.key
+    setAuditError('')
+    try {
+      await props.ctx.system.copy(link)
+      if (key === props.ctx.sessions.current()?.key) setCopiedLink(`Copied ${link}`)
+    } catch {
+      if (key === props.ctx.sessions.current()?.key) setAuditError('Could not copy session link.')
+    }
+  }
   async function loadAudit() {
     const current = record(); if (!current) return
     const key = props.ctx.sessions.current()?.key
@@ -184,7 +196,7 @@ export function RelayPanel(props: { ctx: PluginContext }) {
     const connected = session?.server.connected
     const client = session?.server.client
     generation++; epoch++; setRecord(undefined); setRecords([]); setError(''); setRefreshError(''); setBusy(false); setApproving(false); setTitle(''); setTaskTitle(''); setInterruptReason(''); setConfig(undefined); setConfigBusy(false); setConfigError(''); setConfigNotice('')
-    setAudit([]); setAuditError(''); setExportStatus(''); setExportBusy(false)
+    setAudit([]); setAuditError(''); setExportStatus(''); setCopiedLink(''); setExportBusy(false)
     setRuns([]); setEvidence([]); setCheckName(''); setCheckCommand(''); setCheckReason(''); setCheckAdapter('command'); setCheckPolicy('automated-required'); setCheckScopeValue('task'); setSigning(false)
     if (!location || !connected || !client) { setError('Select a connected session to view relay records.'); return }
     // Snapshot on mount, location change and reconnection. Every matching event triggers
@@ -287,7 +299,15 @@ export function RelayPanel(props: { ctx: PluginContext }) {
               <Show when={task.status === 'running' || task.owner?.sessionID}>
                 <div class="relay-task-foot">
                   <Show when={task.status === 'running'}><p id={`relay-owner-${task.id}`} class="relay-meta">Owner is locked while the task is running</p></Show>
-                  <Show when={task.owner?.sessionID}><p class="relay-meta relay-mono">Owner session: {task.owner!.sessionID}</p></Show>
+                  <Show when={task.owner?.sessionID}>
+                    <p class="relay-meta relay-mono">Owner session: {task.owner!.sessionID}</p>
+                    <Show when={sessionDeepLink(task.owner!.sessionID)}>{link => (
+                      <div class="relay-session-link-row">
+                        <a class="relay-session-link relay-mono" href={link()}>{link()}</a>
+                        <button type="button" class="relay-btn-sm" onClick={() => { void copySessionLink(link()) }}>Copy session link</button>
+                      </div>
+                    )}</Show>
+                  </Show>
                 </div>
               </Show>
             </li>
@@ -414,6 +434,28 @@ export function RelayPanel(props: { ctx: PluginContext }) {
       <details ref={auditDetails} class="relay-audit" onToggle={event => { if (event.currentTarget.open) void loadAudit() }}><summary>Audit</summary>
         <div class="relay-audit-body">
           <Show when={audit().length}><ul class="relay-audit-list"><For each={audit()}>{summary => <li>{summary}</li>}</For></ul></Show>
+          <Show when={auditSessions().length}>
+            <div class="relay-audit-sessions">
+              <h3>Sessions</h3>
+              <ul class="relay-audit-list">
+                <For each={auditSessions()}>{item => (
+                  <li class="relay-audit-session">
+                    <div class="relay-session-link-row">
+                      <span class="relay-mono">{item.role}: {item.sessionID}</span>
+                      <Show when={item.link}>{link => (
+                        <>
+                          <a class="relay-session-link relay-mono" href={link()}>{link()}</a>
+                          <button type="button" class="relay-btn-sm" onClick={() => { void copySessionLink(link()) }}>Copy {item.role} link</button>
+                        </>
+                      )}</Show>
+                    </div>
+                  </li>
+                )}</For>
+              </ul>
+              <Show when={auditSessions().some(item => Boolean(item.link))}><p class="relay-meta">{SESSION_LINK_NOTE}</p></Show>
+            </div>
+          </Show>
+          <Show when={copiedLink()}><p class="relay-meta" role="status" aria-live="polite">{copiedLink()}</p></Show>
           <p class="relay-meta">Export and Copy use the current record.</p>
           <div class="relay-actions"><button type="button" class="relay-btn-sm" disabled={exportBusy()} onClick={() => { void exportReport() }}>Export Markdown</button><button type="button" class="relay-btn-sm" disabled={exportBusy()} onClick={() => { void exportReport(true) }}>Copy</button></div>
           <Show when={exportStatus()}><p class="relay-meta" role="status" aria-live="polite">{exportStatus()}</p></Show><Show when={auditError()}><p role="alert" class="relay-error">{auditError()}</p></Show>

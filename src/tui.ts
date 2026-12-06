@@ -7,7 +7,7 @@ import { phaseActions, isFinalTask, checkScope, type RecordInfo, type PhaseActio
 import { canRecordManual, checkView, evidenceView, evidenceTitle, parseCheckEditPatch } from './view.ts'
 import { renderStatus, recordView, failureMessage, visibleError, approvalMessage, pendingMessage, signOffMessage, signOffError } from './view.ts'
 import { formatTimeout, type ConfigReport, type RoleCheck } from './config.ts'
-import { auditSummary } from './report.ts'
+import { auditSummary, reportSessions, sessionDeepLink, SESSION_LINK_NOTE } from './report.ts'
 import { validateAllowedPaths } from './scope.ts'
 
 const FALLBACK = {
@@ -258,6 +258,10 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
             line(clip(task.title, 220), p.text),
           ]
           if (task.scope) cardNodes.push(line(task.scope, p.subtle))
+          if (task.owner?.sessionID) {
+            const link = sessionDeepLink(task.owner.sessionID)
+            cardNodes.push(line(`owner session: ${task.owner.sessionID}${link ? ` (${link})` : ''}`, p.subtle))
+          }
           if (task.summary) cardNodes.push(line(clip(task.summary, 200), p.muted))
           if (task.findings) cardNodes.push(line(task.findings, task.findings.includes('(0 major)') ? p.muted : p.warn))
           if (task.checks) cardNodes.push(line(task.checks, task.checks.includes('failed') ? p.warn : p.muted))
@@ -337,8 +341,14 @@ export default Plugin.define({ id: 'opencode-relay-orchestration', setup(ctx) {
       try {
         const all = await api().listRecords({}, options())
         const related = current.sessionID ? all.filter(item => item.sessionID === current.sessionID) : [current]
-        const summaries = await Promise.all((related.length ? related : [current]).map(async item => auditSummary(item, await api().listRuns({ recordID: item.id }, options()))))
-        await ctx.ui.dialog.alert({ title: 'Relay audit', message: summaries.join('\n\n') })
+        const summaries = await Promise.all((related.length ? related : [current]).map(async item => {
+          const itemRuns = await api().listRuns({ recordID: item.id }, options())
+          const sessions = reportSessions(item, itemRuns)
+          const sessionLines = sessions.map(entry => `  ${entry.role}: ${entry.sessionID}${entry.link ? ` (${entry.link})` : ''}`)
+          return [auditSummary(item, itemRuns), ...(sessionLines.length ? ['Sessions:', ...sessionLines] : [])].join('\n')
+        }))
+        const message = summaries.join('\n\n')
+        await ctx.ui.dialog.alert({ title: 'Relay audit', message: message.includes('opencode://session/') ? `${message}\n\n${SESSION_LINK_NOTE}` : message })
       } catch { ctx.ui.toast.show({ message: 'Could not load Relay audit.', variant: 'error' }) }
     } },
     { id: 'relay-export', title: 'Relay export Markdown', description: 'Write the selected report to .relay/reports.', palette: true, slash: { name: 'relay-export' }, run: async () => {

@@ -1,5 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
-import { createFallback, recoveryModel, modelRecoveryNotice, isInterruption } from './fallback.ts'
+import { createFallback, recoveryModel, modelRecoveryNotice, modelPolicyNotice, isContentPolicy, isPermissionDenial, isInterruption } from './fallback.ts'
 import { StoreError, type createStore, type RecordInfo, type Op } from './store.ts'
 import { checkScope, isFinalTask, applicableChecks, type RunInfo, type BuildReport, type ReviewReport } from './model.ts'
 import type { parseConfig } from './config.ts'
@@ -309,6 +309,14 @@ function recoveryOptions(record: RecordInfo, taskIndex?: number): string[] {
     '- Select a working chat model, then /relay-resume to continue the failed stage without changing saved role settings',
     '- /relay-status or /relay-audit for details, or /relay-cancel to stop',
   ]
+  if (reason === 'escalated: worker stopped on content policy') return [
+    '- Review and rephrase the task prompt before retrying',
+    '- /relay-status or /relay-audit for details, or /relay-cancel to stop',
+  ]
+  if (reason === 'escalated: worker permission denied') return [
+    '- Review permissions or task scope, then /relay-resume when ready, or /relay-cancel to stop',
+    '- /relay-status or /relay-audit to inspect preserved progress',
+  ]
   if (reason === 'escalated: worker interrupted') return [
     '- /relay-resume when ready to continue, or /relay-cancel to stop',
     '- /relay-status or /relay-audit to inspect preserved progress',
@@ -447,7 +455,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     try { return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), 10000); timer.unref?.() })]) }
     finally { clearTimeout(timer) }
   }
-  function sendSynthetic(sessionID: string, dedupeKey: string, description: string, text: string) {
+  function sendSynthetic(sessionID: string, dedupeKey: string, description: string, text: string, resume = true) {
     if (!sessionID) return
     const synthetic = ctx.session?.synthetic
     if (typeof synthetic !== 'function') return
@@ -455,7 +463,7 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     if (notified.size >= 1000) notified.delete(notified.values().next().value!)
     notified.add(dedupeKey)
     try {
-      void bounded(Promise.resolve(synthetic({ sessionID, text, description, delivery: 'steer' })), 'Parent notification timed out after 10 seconds')
+      void bounded(Promise.resolve(synthetic({ sessionID, text, description, delivery: 'steer', ...(resume ? {} : { resume: false }) })), 'Parent notification timed out after 10 seconds')
         .catch(failure => { console.error('Relay parent notification failed', dedupeKey, failure) })
     } catch (failure) {
       console.error('Relay parent notification failed', dedupeKey, failure)
@@ -590,15 +598,17 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
     }
     return undefined
   }
-  async function finish(run: RunInfo, failed: boolean, timedOut = false, failureDetail = '', interrupted = false) {
+  async function finish(run: RunInfo, failed: boolean, timedOut = false, failureDetail = '', interrupted = false, policyRefused = false, permissionDenied = false) {
     const config = await getConfig(); store.limits(config.limits)
     try {
     const current = (await store.listRuns(run.recordID)).find(item => item.id === run.id)!
     if (current.status !== 'active') return
     if (failed) await store.updateRun(run.recordID, run.id, item => { item.modelFailure = true })
-    await end(current, interrupted ? 'interrupted' : failed || timedOut || !current.report ? 'failed' : 'reported')
+    await end(current, interrupted || permissionDenied ? 'interrupted' : failed || policyRefused || timedOut || !current.report ? 'failed' : 'reported')
     const record = await store.get(run.recordID)
     if (record.phase !== 'running') return
+    if (policyRefused) { await escalate(record.id, run.taskID, 'worker stopped on content policy', modelPolicyNotice(run.role, run.model).text); return }
+    if (permissionDenied) { await escalate(record.id, run.taskID, 'worker permission denied', `${run.role} stopped because a permission was denied; this was not classified as a model failure`); return }
     if (interrupted) { await escalate(record.id, run.taskID, 'worker interrupted', `${run.role} execution was interrupted; this was not classified as a model failure`); return }
     if (timedOut) { await escalate(record.id, run.taskID, 'worker timed out', `${run.role} inactive for ${formatTimeout(config.limits.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS)} (attempt ${run.attempt})`); return }
     if (failed) { await escalate(record.id, run.taskID, failureDetail ? `worker failed: ${failureDetail}` : 'worker failed', failureDetail || `${run.role} session failed (attempt ${run.attempt})`); return }
@@ -858,11 +868,22 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
       let failed = false
       let timedOut = false
       let interrupted = false
+      let policyRefused = false
+      let permissionDenied = false
       let failureDetail = ''
-      const recover = async (failed: unknown) => {
+      const markKind = (kind: Awaited<ReturnType<typeof fallback.classifyFailure>>) => {
+        if (kind === 'policy') { policyRefused = true; return true }
+        if (kind === 'permission') { permissionDenied = true; return true }
+        if (kind === 'interrupted') { interrupted = true; return true }
+        return false
+      }
+      const recover = async (failureArg: unknown) => {
         const latest = await store.get(record.id)
         if (latest.phase !== 'running' || (await store.listRuns(record.id)).find(item => item.id === run.id)?.report) return false
-        const recovered = await fallback.recover(session.id, failed, async candidate => {
+        const kind = await fallback.classifyFailure(session.id, failureArg)
+        if (markKind(kind)) return false
+        if (kind !== 'transient') return false
+        const recovered = await fallback.recover(session.id, failureArg, async candidate => {
           const catalog = await ctx.model.list({})
           const found = catalog.data.find(item => item.id === candidate.id && item.providerID === candidate.providerID)
           if (!found || found.enabled === false || !found.capabilities.tools) return false
@@ -879,71 +900,71 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
           const notice = modelRecoveryNotice(role, failedModel, selected)
           sendSynthetic(record.sessionID, `model:${run.id}:switch`, notice.description, notice.text)
         }
+        fallback.clearError(session.id)
         await ctx.session.prompt({ sessionID: session.id, text: `The previous model failed. Continue the existing task from the current workspace and conversation; inspect existing work first and do not repeat completed actions. All original permissions, file scope, verification and human approval requirements still apply.\n\n${verification}${prompt}`, ...(files.length ? { files } : {}) })
         await waitWorker(session.id, workerTimeoutMs)
-        const outcome = (await ctx.session.get({ sessionID: session.id })).outcome
-        if (outcome === 'interrupted') { interrupted = true; return true }
-        if (outcome === 'failed') throw new Error('Relay fallback model failed')
+        const afterKind = await fallback.classifyFailure(session.id)
+        if (markKind(afterKind)) return true
+        if (afterKind === 'transient') throw new Error('Relay fallback model failed')
         return true
       }
-      try {
-        await ctx.session.prompt({ sessionID: session.id, text: (resumeRun ? 'Continue the existing task and conversation after a model failure. Inspect existing work first; do not repeat completed actions. All original restrictions and approval gates still apply.\n\n' : '') + verification + prompt, ...(files.length ? { files } : {}) })
-        await waitWorker(session.id, workerTimeoutMs)
-        await recover(false)
-        if (!(await store.listRuns(record.id)).find(item => item.id === run.id)?.report) {
-          const outcome = (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome
-          if (outcome === 'interrupted') interrupted = true
-          if (outcome === 'failed') throw new Error('Relay worker model failed')
-        }
-      } catch (failure) {
-        if (!(failure instanceof WorkerTimeoutError)) {
-          try { if (await recover(failure)) failure = undefined }
-          catch (fallbackFailure) { failure = fallbackFailure }
-        }
-        if (!failure) { /* Fallback completed in the existing worker session. */ }
-        else if (isInterruption(failure)) interrupted = true
+      const handleFailure = async (failure: unknown, logLabel: string) => {
+        if (isContentPolicy(failure)) { policyRefused = true }
+        else if (isPermissionDenial(failure)) { permissionDenied = true }
+        else if (isInterruption(failure)) { interrupted = true }
         else if (failure instanceof WorkerTimeoutError) {
           timedOut = true
           try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
           catch (interruptFailure) { console.error('Relay timed-out worker interrupt failed', run.id, interruptFailure) }
         } else {
-          failed = true
-          failureDetail = summarizeError(failure)
+          try { if (await recover(failure)) failure = undefined }
+          catch (fallbackFailure) { failure = fallbackFailure }
+          if (!failure) { /* Fallback completed or classified terminal state in the existing worker session. */ }
+          else if (policyRefused || permissionDenied || interrupted) { /* Classified non-outage stop; skip modelFailure. */ }
+          else if (isContentPolicy(failure)) policyRefused = true
+          else if (isPermissionDenial(failure)) permissionDenied = true
+          else if (isInterruption(failure)) interrupted = true
+          else if (failure instanceof WorkerTimeoutError) {
+            timedOut = true
+            try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
+            catch (interruptFailure) { console.error('Relay timed-out worker interrupt failed', run.id, interruptFailure) }
+          } else {
+            failed = true
+            failureDetail = summarizeError(failure)
+          }
         }
-        if (failure) console.error('Relay worker failed', run.id, failure)
+        if (failure) console.error(logLabel, run.id, failure)
       }
-      if (!failed && !timedOut && !interrupted) {
+      try {
+        fallback.clearError(session.id)
+        await ctx.session.prompt({ sessionID: session.id, text: (resumeRun ? 'Continue the existing task and conversation after a model failure. Inspect existing work first; do not repeat completed actions. All original restrictions and approval gates still apply.\n\n' : '') + verification + prompt, ...(files.length ? { files } : {}) })
+        await waitWorker(session.id, workerTimeoutMs)
+        await recover(false)
+        if (!policyRefused && !permissionDenied && !interrupted && !(await store.listRuns(record.id)).find(item => item.id === run.id)?.report) {
+          const kind = await bounded(fallback.classifyFailure(session.id), 'Worker outcome timed out')
+          if (!markKind(kind) && kind === 'transient') throw new Error('Relay worker model failed')
+        }
+      } catch (failure) {
+        await handleFailure(failure, 'Relay worker failed')
+      }
+      if (!failed && !timedOut && !interrupted && !policyRefused && !permissionDenied) {
         const nudge = await serialize(record.id, () => recoveryNudge(run))
         if (nudge) {
           try {
+            fallback.clearError(session.id)
             await ctx.session.prompt({ sessionID: session.id, text: nudge })
             await waitWorker(session.id, workerTimeoutMs)
             await recover(false)
-            if (!(await store.listRuns(record.id)).find(item => item.id === run.id)?.report) {
-              const outcome = (await bounded(ctx.session.get({ sessionID: session.id }), 'Worker outcome timed out')).outcome
-              if (outcome === 'interrupted') interrupted = true
-              if (outcome === 'failed') throw new Error('Relay worker model failed')
+            if (!policyRefused && !permissionDenied && !interrupted && !(await store.listRuns(record.id)).find(item => item.id === run.id)?.report) {
+              const kind = await bounded(fallback.classifyFailure(session.id), 'Worker outcome timed out')
+              if (!markKind(kind) && kind === 'transient') throw new Error('Relay worker model failed')
             }
           } catch (failure) {
-            if (!(failure instanceof WorkerTimeoutError)) {
-              try { if (await recover(failure)) failure = undefined }
-              catch (fallbackFailure) { failure = fallbackFailure }
-            }
-            if (!failure) { /* Fallback completed in the existing worker session. */ }
-            else if (isInterruption(failure)) interrupted = true
-            else if (failure instanceof WorkerTimeoutError) {
-              timedOut = true
-              try { await bounded(ctx.session.interrupt({ sessionID: session.id }), 'Worker interrupt timed out after 10 seconds') }
-              catch (interruptFailure) { console.error('Relay timed-out worker interrupt failed', run.id, interruptFailure) }
-            } else {
-              failed = true
-              failureDetail = summarizeError(failure)
-            }
-            if (failure) console.error('Relay worker recovery failed', run.id, failure)
+            await handleFailure(failure, 'Relay worker recovery failed')
           }
         }
       }
-      await serialize(record.id, () => finish(run, failed, timedOut, failureDetail, interrupted))
+      await serialize(record.id, () => finish(run, failed, timedOut, failureDetail, interrupted, policyRefused, permissionDenied))
     })().catch(async failure => {
       const detail = summarizeError(failure)
       console.error('Relay worker settlement failed', run.id, failure)
@@ -1050,10 +1071,17 @@ export function createOrchestrator(ctx: Plugin.Context, store: ReturnType<typeof
   }
   return {
     isWorker: (sessionID: string) => workers.has(sessionID),
+    onRetry: (input: { sessionID: string; error: unknown; decision: { retry: boolean; delay?: number } }) => {
+      if (!workers.has(input.sessionID)) return
+      if (isContentPolicy(input.error) || isPermissionDenial(input.error) || isInterruption(input.error)) {
+        input.decision = { retry: false }
+        fallback.recordError(input.sessionID, input.error)
+      }
+    },
     scopeForSession: (sessionID: string) => scopes.get(sessionID),
     touch: (sessionID: string) => { watchdogs.get(sessionID)?.touch() },
     notifyTransition: (record: RecordInfo, kind: 'interrupted' | 'ready' | 'completed', taskID?: string, detail?: string) => { notifyParent(record, kind, taskID, detail) },
-    notifyAlert: (sessionID: string, dedupeKey: string, description: string, text: string) => { sendSynthetic(sessionID, dedupeKey, description, text) },
+    notifyAlert: (sessionID: string, dedupeKey: string, description: string, text: string, resume = true) => { sendSynthetic(sessionID, dedupeKey, description, text, resume) },
     drive: (id: string) => serialize(id, () => driveNow(id)),
     async reconcile() {
       for (const record of await store.list()) {

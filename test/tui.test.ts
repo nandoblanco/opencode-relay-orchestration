@@ -339,3 +339,30 @@ test('TUI renders check cwd and runs relay-edit-check updateCheck mutation', asy
     assert.deepEqual(mutations[0], { type: 'updateCheck', checkID: 'c1', patch: { cwd: 'packages/core', command: 'npm test' } })
   } finally { await dispose?.() }
 })
+test('TUI renders owner session deep links on tasks and planner/explorer/worker links in relay-audit', async () => {
+  const base = await createStore(memoryStorage(), { directory: '/project', projectID: 'project' }).create('Linked Plan', 'ses_planner_tui')
+  const record = {
+    ...base,
+    phase: 'running' as const,
+    explorerSessions: ['ses_explorer_tui'],
+    tasks: [{ id: 't1', title: 'Linked task', status: 'running' as const, owner: { role: 'builder' as const, sessionID: 'ses_builder_tui' }, fixCycles: 0, updatedAt: base.updatedAt }],
+  }
+  const run = { id: 'r1', recordID: record.id, taskID: 't1', stage: 'build' as const, role: 'builder' as const, model: { providerID: 'test', id: 'build' }, sessionID: 'ses_builder_tui', attempt: 1, status: 'active' as const, startedAt: base.createdAt }
+  const slots: any[] = []; const layers: any[] = []; const alerts: any[] = []
+  const api = { validateConfig: async () => ({ roles: [], errors: [], limits: { maxRunningTasks: 1, maxFixCycles: 2, workerTimeoutMs: 1800000 }, reviewMode: 'pragmatic', enableProbe: false }), listRecords: async () => [record], getSnapshot: async () => record, listRuns: async () => [run], listEvidence: async () => [], events: { on: () => () => {} } }
+  const ctx = { location: { directory: '/project' }, client: { rpc: () => api }, data: { on: () => () => {} }, keymap: { layer: (factory: any) => { layers.push(factory()) } }, ui: { slot: (claim: any) => { slots.push(claim); return () => {} }, router: { current: () => ({ type: 'session', sessionID: 'ses_planner_tui' }) }, panel: { open: () => true, current: () => ({ name: 'opencode-relay-orchestration:status' }) }, dialog: { alert: async (input: any) => { alerts.push(input) } }, toast: { show: () => {} } } } as unknown as Plugin.Context
+  const dispose = await plugin.setup(ctx)
+  try {
+    slots.find(slot => slot.append === 'app').render()
+    const node = slots.find(slot => slot.append === 'session.panel').render({ name: 'opencode-relay-orchestration:status', sessionID: 'ses_planner_tui', focused: true })
+    const runCmd = (id: string) => layers.flatMap(layer => layer.commands).find((c: any) => c.id === id).run()
+    await runCmd('relay-status')
+    assert.ok(node.content.includes('owner session: ses_builder_tui (opencode://session/ses_builder_tui)'))
+    await runCmd('relay-audit')
+    assert.equal(alerts.length, 1)
+    assert.ok(alerts[0].message.includes('planner: ses_planner_tui (opencode://session/ses_planner_tui)'))
+    assert.ok(alerts[0].message.includes('explorer: ses_explorer_tui (opencode://session/ses_explorer_tui)'))
+    assert.ok(alerts[0].message.includes('builder: ses_builder_tui (opencode://session/ses_builder_tui)'))
+    assert.match(alerts[0].message, /does not unarchive archived sessions/i)
+  } finally { await dispose?.() }
+})

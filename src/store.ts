@@ -199,6 +199,17 @@ export function createStore(storage: Context['storage'], location: RecordInfo['l
         return persist(record)
       })
     },
+    recordExplorer(id: string, sessionID: string) {
+      return serialize(async () => {
+        const record = await get(id)
+        const trimmed = sessionID.trim()
+        if (!trimmed || Array.from(trimmed).length > 200) return record
+        const existing = record.explorerSessions ?? []
+        if (existing.includes(trimmed) || existing.length >= 100) return record
+        record.explorerSessions = [...existing, trimmed]
+        return persist(record)
+      })
+    },
     listRuns,
     listEvidence,
     createEvidence(input: Omit<Evidence, 'id'>) {

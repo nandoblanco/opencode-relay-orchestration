@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { auditMarkdown, auditSummary } from '../src/report.ts'
+import { auditMarkdown, auditSummary, formatSessionRef, reportSessions, sessionDeepLink, SESSION_LINK_NOTE } from '../src/report.ts'
 import { createStore } from '../src/store.ts'
 import { memoryStorage } from './helpers.ts'
 import type { RunInfo, Evidence } from '../src/model.ts'
@@ -75,4 +75,49 @@ test('audit preserves closing HTML/XML tags while redacting angle-bracketed path
   const finalMd = auditMarkdown(record, [run], [evidence])
   assert.ok(finalMd.includes('## Checks\n- Browser; playwright; automated-required; final gate; cwd: packages/web; command: npm test'))
   assert.ok(finalMd.includes(`- ${longTitle}; completed; owner unassigned; fix cycles 0; scope: src/footer.ts, src/styles/`))
+})
+test('sessionDeepLink validates OpenCode Desktop ses IDs and auditMarkdown emits planner, explorer, and worker links while retaining raw IDs', async () => {
+  assert.equal(sessionDeepLink('ses_abc123_XYZ-1.2'), 'opencode://session/ses_abc123_XYZ-1.2')
+  for (const bad of ['', 'child', 'worker-1', 'ses_bad..path', 'ses_bad/slash', 'ses_bad space', `ses_${'a'.repeat(253)}`, undefined]) {
+    assert.equal(sessionDeepLink(bad), undefined, `expected invalid link for ${String(bad)}`)
+  }
+  assert.equal(formatSessionRef('ses_abc_123'), '`ses_abc_123` (<opencode://session/ses_abc_123>)')
+  assert.equal(formatSessionRef('legacy_worker|1'), '`legacy_worker&#124;1`')
+
+  const store = createStore(memoryStorage(), { directory: '/project', projectID: 'project' })
+  let record = await store.create('Deep links', 'ses_planner_01')
+  const revBefore = record.revision
+  const planRevBefore = record.planRevision
+  record = await store.recordExplorer(record.id, 'ses_explorer_01')
+  record = await store.recordExplorer(record.id, 'ses_explorer_01')
+  record = await store.recordExplorer(record.id, 'legacy-explorer')
+  assert.equal(record.revision, revBefore)
+  assert.equal(record.planRevision, planRevBefore)
+  assert.deepEqual(record.explorerSessions, ['ses_explorer_01', 'legacy-explorer'])
+
+  const runs: RunInfo[] = [
+    { id: 'r1', recordID: record.id, taskID: 't1', stage: 'build', role: 'builder', model: { providerID: 'test', id: 'build' }, sessionID: 'ses_builder_01', attempt: 1, status: 'reported', startedAt: record.createdAt },
+    { id: 'r2', recordID: record.id, taskID: 't1', stage: 'review', role: 'reviewer', model: { providerID: 'test', id: 'review' }, sessionID: 'ses_reviewer_01', attempt: 1, status: 'reported', startedAt: record.createdAt },
+    { id: 'r3', recordID: record.id, taskID: 't1', stage: 'build', role: 'builder', model: { providerID: 'test', id: 'build' }, sessionID: 'legacy_worker', attempt: 2, status: 'failed', startedAt: record.createdAt },
+  ]
+  assert.deepEqual(reportSessions(record, runs), [
+    { role: 'planner', sessionID: 'ses_planner_01', link: 'opencode://session/ses_planner_01' },
+    { role: 'explorer', sessionID: 'ses_explorer_01', link: 'opencode://session/ses_explorer_01' },
+    { role: 'explorer', sessionID: 'legacy-explorer' },
+    { role: 'builder', sessionID: 'ses_builder_01', link: 'opencode://session/ses_builder_01' },
+    { role: 'reviewer', sessionID: 'ses_reviewer_01', link: 'opencode://session/ses_reviewer_01' },
+    { role: 'builder', sessionID: 'legacy_worker' },
+  ])
+
+  const markdown = auditMarkdown(record, runs, [])
+  assert.ok(markdown.includes('## Sessions'))
+  assert.ok(markdown.includes('- Planner: `ses_planner_01` (<opencode://session/ses_planner_01>)'))
+  assert.ok(markdown.includes('- Explorer: `ses_explorer_01` (<opencode://session/ses_explorer_01>)'))
+  assert.ok(markdown.includes('- Explorer: `legacy-explorer`'))
+  assert.ok(!markdown.includes('opencode://session/legacy-explorer'))
+  assert.ok(markdown.includes('| build | builder | test/build | `ses_builder_01` (<opencode://session/ses_builder_01>) | 1 | reported |'))
+  assert.ok(markdown.includes('| review | reviewer | test/review | `ses_reviewer_01` (<opencode://session/ses_reviewer_01>) | 1 | reported |'))
+  assert.ok(markdown.includes('| build | builder | test/build | `legacy_worker` | 2 | failed |'))
+  assert.ok(markdown.includes(`- Note: ${SESSION_LINK_NOTE}`))
+  assert.ok(!markdown.includes('ses\\_planner\\_01'))
 })

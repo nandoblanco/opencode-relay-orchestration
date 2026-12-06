@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 (2026-12-05)
+
+- Update `@opencode/plugin` to `2.4.5` and add Relay-local scripted OpenCode SDK integration tests (`npm run test:integration`, `test/support/scripted-model.ts`, `test/integration/scripted-session.test.ts`) using `OpenCode.create({ plugins: [...] })` with fail-closed HTTP interception across `primary`, `title`, `compaction`, and `generate` requests, isolated config/storage, and zero credentials or network calls.
+- Classify OpenCode 2.4.5 content-policy refusals (`provider.content-filter`), permission denials (`Permission.DeclinedError`, `Permission.BlockedError`, `Permission.CorrectedError`, `permission.rejected`), parallel-sibling cancellations (`aborted`, `QuestionTool.CancelledError`), and interrupted outcomes at every planner, explorer, and worker fallback entry (`src/fallback.ts`, `src/planner.ts`, `src/orchestrator.ts`, `src/server.ts`, `src/view.ts`). Stop without model replacement, continuation prompts, or advice to route unchanged refused requests to another model, pass `resume: false` on planner-session stop/switch synthetic notices so refused/failed planner sessions do not wake another model call, and normalize `variant: "default"` in `sameModel` so transient one-shot recovery still works cleanly.
+- Add `opencode://session/<id>` deep links alongside raw planner, explorer, and worker session IDs across Markdown audit exports (`src/report.ts`), `/relay-audit` chat output (`src/planner.ts`), TUI task cards and `relay-audit` dialogs (`src/tui.ts`), and Desktop GUI task cards and Audit details (`src/gui.tsx`, `src/gui.css`), persisting optional `RecordInfo.explorerSessions` without bumping revisions and noting OpenCode Desktop multi-server resolution and non-unarchiving behavior.
+- Recognize shared Playwright modules passed as `file:` URL command arguments during verification preflight, including encoded spaces, instead of incorrectly reporting the package unavailable. Ignore malformed file URLs without aborting preflight; add regression coverage.
+
 ## 1.3.0 (2026-12-02)
 
 - Keep worker/explorer aborts, interrupted outcomes, and interrupted planner replacements separate from model-failure alerts. Scope planner stop deduplication to each manual recovery attempt so returning to an earlier model still reports a new failure.

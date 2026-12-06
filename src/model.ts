@@ -39,7 +39,7 @@ export type RecordInfo = {
   cancelReason?: string
   plannerSession?: { previousModel?: { providerID: string; id: string; variant?: string }; model?: { providerID: string; id: string; variant?: string }; tokensAtStart: NonNullable<RunInfo['tokens']>; tokensAtEnd?: NonNullable<RunInfo['tokens']>; restoredAt?: string }
   schemaVersion: 3; id: string; revision: number; planRevision: number; phase: Phase; interruptReason?: string; title: string
-  location: { directory: string; projectID: string }; sessionID?: string
+  location: { directory: string; projectID: string }; sessionID?: string; explorerSessions?: string[]
   createdAt: string; updatedAt: string
   pendingApproval?: { key: string; revision: number }
   approvalResult?: { revision: number; outcome: 'approved' | 'rejected' | 'stale' | 'withdrawn'; at: string }

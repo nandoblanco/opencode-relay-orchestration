@@ -43,7 +43,7 @@ Multi-model coding workflows often start as custom slash prompts or `AGENTS.md` 
 | Actionable parent-chat alerts | Automatically steers the parent session (`ctx.session.synthetic`) on every stop, escalation, server restart, ready-for-sign-off state, sign-off completion, and background approval/sign-off/manual outcome with sanitized root-cause details and tailored recovery `Options:` commands |
 | Structural builder file-scope gate (`allowedPaths`) | Up to 20 repo-relative paths or globs per task structurally deny `edit`, `write`, `patch`, `apply_patch`, and `multiedit` calls outside scope via `ctx.permission.hook('evaluate')` |
 | Screenshot hashing & attachment caps | Playwright checks collect fresh PNGs under `screenshotDir` (default `.screenshots`), SHA-256 hash them, fail loudly above 40 files or 50 MiB per check, and escalate reviews above 40 files or 50 MiB combined |
-| Redacted Audit & Markdown export | Inspect related records, worker token totals, planner session token delta, evidence, and reviews in TUI (`/relay-audit`, `/relay-export`) or Desktop (`Export Markdown` / `Copy Markdown`), with local path redaction |
+| Redacted Audit & Markdown export | Inspect related records, planner/explorer/worker session IDs with `opencode://session/<id>` links, worker token totals, planner session token delta, evidence, and reviews in TUI (`/relay-audit`, `/relay-export`) or Desktop (`Export Markdown` / `Copy Markdown`), with local path redaction |
 | Full Desktop, TUI & Mobile parity | Native OpenTUI panel (`src/tui.ts`, 23 commands), Desktop side panel (`src/gui.tsx`, bundled to `dist/gui-experimental.cjs`), and 24 chat slash commands registered in both `ctx.command.transform` and `ctx.session.hook('prompt')` |
 
 ## Installation
@@ -137,7 +137,7 @@ If the planner fails after a draft was created, select a working chat model and 
 
 Failures from any model can trigger one automatic fallback for the planner, builder, reviewer, and explorer. Relay prefers the parent's currently selected chat model and otherwise tries the captured starting model when it differs from the failed model. Model selection includes the variant. Child execution outcomes are checked before sending a missing-report nudge. The same session, permissions, file scope, existing work, and approval gates are preserved. A reviewer fallback must support tools and any attached images. Worker run records show the actual model used after fallback. Saved role settings remain unchanged, so unrelated future runs still start with the configured model.
 
-Fallback stops rather than loops if no different model is available, the replacement fails, or required capabilities are unavailable. For a failed builder or reviewer, select another chat model and run `/relay-resume` (or `/relay-retry` for a blocked task). Relay resumes the failed stage in its existing child session, including a failed review without rebuilding the successful build; completed tasks and approvals remain intact. If both attempts fail, select another model and resume again. For a failed explorer, select a working chat model and retry `relay_explore`. User interruptions and worker inactivity timeouts are not model failures and do not trigger automatic fallback. Planner fallback uses OpenCode's retry hook and waits for the failed execution to settle before continuing; `/relay --session-model` remains available for manual recovery.
+Fallback stops rather than loops if no different model is available, the replacement fails, or required capabilities are unavailable. For a failed builder or reviewer, select another chat model and run `/relay-resume` (or `/relay-retry` for a blocked task). Relay resumes the failed stage in its existing child session, including a failed review without rebuilding the successful build; completed tasks and approvals remain intact. If both attempts fail, select another model and resume again. For a failed explorer, select a working chat model and retry `relay_explore`. User interruptions, permission denials, parallel-sibling cancellations, content-policy refusals (`provider.content-filter`), and worker inactivity timeouts are not model-outage failures and do not trigger automatic model replacement or continuation prompts. On content-policy refusal, Relay stops and asks you to review and rephrase the request instead of routing the unchanged request to another model. Planner fallback uses OpenCode's retry hook and waits for the failed execution to settle before continuing; `/relay --session-model` remains available for manual recovery.
 
 Model recovery also steers the main chat with an explicit notice naming the role, previous model, replacement model, and variants. Successful switches continue the existing session without requiring user action. If recovery cannot continue, the notice identifies the stopped role/model and its recovery command, explains what progress was preserved, and confirms saved role settings are unchanged. Planner and explorer failures receive these notices as well as worker interruptions; raw transport errors are not included. Notices use the host's `ctx.session.synthetic` delivery and are best-effort if the parent session is unavailable.
 User interruptions are not reported as model failures. Duplicate notices are suppressed within a recovery attempt; a later manual attempt that returns to the same model can report its own new failure.
@@ -145,7 +145,7 @@ User interruptions are not reported as model failures. Duplicate notices are sup
 ### Zero-Token TUI & Desktop GUI Commands
 
 1. **Interactive `/relay-status` panel**: Run `/relay-status` to open the Relay panel in the TUI (`opencode-relay-orchestration:status`) or focus the persistent `Relay` side panel in OpenCode Desktop (`opencode-relay-orchestration:relay-status`).
-2. **Audit & report export**: Run `/relay-audit` to view summaries for related records, or `/relay-export` to write `<project>/.relay/reports/relay-<id8>.md`. In Desktop, expand the **Audit** section to inspect summaries or click **Export Markdown** / **Copy Markdown**.
+2. **Audit & report export**: Run `/relay-audit` to view summaries and planner/explorer/worker session references for related records, or `/relay-export` to write `<project>/.relay/reports/relay-<id8>.md`. In Desktop, expand the **Audit** section to inspect summaries, view or copy `opencode://session/<id>` links alongside raw session IDs, or click **Export Markdown** / **Copy**. OpenCode Desktop resolves `opencode://session/<id>` across connected servers in list order, opens child sessions in their root tab, and does not unarchive archived sessions.
 3. **Command palette**: Press `Ctrl+P` (`Cmd+K` / `Ctrl+K` in Desktop) and search `Relay` to access status, validation, plan actions, approvals, and export commands without starting a model turn.
 
 ## Commands Reference
@@ -328,16 +328,18 @@ Configure defaults under `"options"` in `~/.config/opencode/opencode.jsonc`, or 
 
 ## Development Checks
 
-Requires Node.js `^22.15.0 || >=23.5.0` and `@opencode/plugin` `2.3.2`. Run the verification suite from the repository root:
+Requires Node.js `^22.15.0 || >=23.5.0` and `@opencode/plugin` `2.4.5`. Run the verification suite from the repository root:
 
 ```sh
 npm test
+npm run test:integration
 npm run typecheck
 npm run build
 npm run test:gui
 ```
 
-- `npm test` runs unit and integration tests (`test/*.test.ts`) using Node's native test runner with `--experimental-strip-types`.
+- `npm test` runs unit tests (`test/*.test.ts`) using Node's native test runner with `--experimental-strip-types`.
+- `npm run test:integration` runs Relay-local scripted OpenCode SDK session tests (`test/integration/*.test.ts`) in memory using `@opencode/sdk` `2.4.5` with synthetic HTTP interception and zero outbound network calls.
 - `npm run typecheck` runs `tsc --noEmit`.
 - `npm run build` bundles `src/gui.tsx` and `src/gui.css` into `dist/gui-experimental.cjs`.
 - `npm run test:gui` runs Playwright smoke and layout checks across mocked OpenCode Desktop widths via `test/gui-smoke.mjs`.

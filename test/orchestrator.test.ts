@@ -1416,3 +1416,112 @@ test('reviewer prompt hardens allowedPaths blocking rule, injects sanitized pend
   await h3.mutate(r3.id, { type: 'cancel' })
   await h3.dispose()
 })
+
+test('worker content-policy refusal stops without model replacement, continuation nudge, or modelFailure flag', async t => {
+  t.mock.method(console, 'error', () => {})
+  const primary = { providerID: 'test', id: 'build', variant: 'medium' }
+  const starting = { providerID: 'other', id: 'starting', variant: 'high' }
+  const h = await harness({ roles: { builder: primary, reviewer: { providerID: 'test', id: 'review' } } })
+  const switches: any[] = []
+  ;(h.ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
+  t.mock.method(h.ctx.model, 'list', async () => ({ data: [primary, starting].map(model => ({ ...model, enabled: true, capabilities: { tools: true, input: ['text', 'image'] }, variants: model.variant ? [{ id: model.variant }] : [] })) }) as any)
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), ...(input.sessionID.startsWith('worker-') ? { outcome: 'failed' } : { model: starting }) }) as any)
+  ;(h.ctx.session as any).context = async () => [
+    { type: 'user', text: 'Build task' },
+    { type: 'assistant', error: { type: 'provider.content-filter', message: 'Provider blocked the response' }, content: [] },
+    { type: 'idle', outcome: 'failed', error: { type: 'provider.content-filter', message: 'Provider blocked the response' } },
+  ]
+  const record = await h.plan(2)
+  const approvalsBefore = structuredClone(record.approvals)
+  await h.store.write(record.id, record.revision, current => { current.plannerSession = { previousModel: starting, tokensAtStart: h.tokens } })
+  await h.mutate(record.id, { type: 'start' })
+  await h.finish(0)
+  await until(async () => (await h.store.get(record.id)).phase === 'interrupted')
+  await until(async () => h.synthetics.length > 0)
+  const after = await h.store.get(record.id)
+  const runs = await h.store.listRuns(record.id)
+  assert.deepEqual(switches, [])
+  assert.equal(h.created.length, 1)
+  assert.equal(h.prompts.length, 1)
+  assert.equal(runs.length, 1)
+  assert.notEqual(runs[0].modelFailure, true)
+  assert.equal(runs[0].status, 'failed')
+  assert.equal(after.interruptReason, 'escalated: worker stopped on content policy')
+  assert.deepEqual(after.approvals, approvalsBefore)
+  assert.match(h.synthetics[0].text, /content-policy grounds/i)
+  assert.match(h.synthetics[0].text, /rephrase/i)
+  assert.doesNotMatch(h.synthetics[0].text, /Select a working chat model|switched from/i)
+  await h.dispose()
+})
+
+for (const scenario of ['permission-declined-outcome', 'permission-rejected-context', 'permission-declined-throw', 'parallel-sibling-cancelled', 'interrupted-stream-backoff'] as const) test(`worker ${scenario} does not switch models, repeat work, or bypass approvals`, async t => {
+  t.mock.method(console, 'error', () => {})
+  const primary = { providerID: 'test', id: 'build', variant: 'medium' }
+  const starting = { providerID: 'other', id: 'starting', variant: 'high' }
+  const h = await harness({ roles: { builder: primary, reviewer: { providerID: 'test', id: 'review' } } })
+  const switches: any[] = []
+  ;(h.ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
+  t.mock.method(h.ctx.model, 'list', async () => ({ data: [primary, starting].map(model => ({ ...model, enabled: true, capabilities: { tools: true, input: ['text', 'image'] }, variants: model.variant ? [{ id: model.variant }] : [] })) }) as any)
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({
+    ...await get(input),
+    ...(input.sessionID.startsWith('worker-')
+      ? { outcome: scenario === 'permission-rejected-context' ? 'failed' : 'interrupted' }
+      : { model: starting }),
+  }) as any)
+  ;(h.ctx.session as any).context = async () => {
+    if (scenario === 'permission-rejected-context') return [{ type: 'user', text: 'Build' }, { type: 'assistant', error: { type: 'permission.rejected', message: 'Permission denied: edit' }, content: [] }, { type: 'idle', outcome: 'failed', error: { type: 'permission.rejected', message: 'Permission denied: edit' } }]
+    if (scenario === 'parallel-sibling-cancelled') return [{ type: 'user', text: 'Build' }, { type: 'assistant', error: { type: 'aborted', message: 'Step interrupted' }, content: [{ type: 'tool', id: 't1', name: 'edit', state: { status: 'error', error: { type: 'aborted', message: 'The user declined this tool call' } } }, { type: 'tool', id: 't2', name: 'shell', state: { status: 'error', error: { type: 'aborted', message: 'Tool execution interrupted' } } }] }, { type: 'idle', outcome: 'interrupted' }]
+    if (scenario === 'interrupted-stream-backoff') return [{ type: 'user', text: 'Build' }, { type: 'assistant', error: { type: 'aborted', message: 'Step interrupted' }, content: [] }, { type: 'idle', outcome: 'interrupted' }]
+    return [{ type: 'user', text: 'Build' }, { type: 'idle', outcome: 'interrupted' }]
+  }
+  if (scenario === 'permission-declined-throw') {
+    t.mock.method(h.ctx.session, 'prompt', async () => { throw { _tag: 'Permission.DeclinedError' } })
+  }
+  const record = await h.plan(2)
+  const approvalsBefore = structuredClone(record.approvals)
+  await h.store.write(record.id, record.revision, current => { current.plannerSession = { previousModel: starting, tokensAtStart: h.tokens } })
+  await h.mutate(record.id, { type: 'start' })
+  if (scenario !== 'permission-declined-throw') await h.finish(0)
+  await until(async () => (await h.store.get(record.id)).phase === 'interrupted')
+  await until(async () => h.synthetics.length > 0)
+  const after = await h.store.get(record.id)
+  const runs = await h.store.listRuns(record.id)
+  assert.deepEqual(switches, [])
+  assert.equal(h.created.length, 1)
+  assert.equal(h.prompts.length, scenario === 'permission-declined-throw' ? 0 : 1)
+  assert.equal(runs.length, 1)
+  assert.notEqual(runs[0].modelFailure, true)
+  assert.equal(runs[0].status, 'interrupted')
+  assert.deepEqual(after.approvals, approvalsBefore)
+  assert.ok(h.synthetics.every(notice => !/Select a working chat model|model replacement|model stopped/i.test(notice.text)))
+  await h.dispose()
+})
+
+test('transient worker 500 outage control still uses one-shot recovery and preserves completed work and approvals', async t => {
+  const primary = { providerID: 'test', id: 'build', variant: 'medium' }
+  const starting = { providerID: 'other', id: 'starting', variant: 'high' }
+  const h = await harness({ roles: { builder: primary, reviewer: { providerID: 'test', id: 'review' } } })
+  const switches: any[] = []
+  ;(h.ctx.session as any).switchModel = async (input: any) => { switches.push(input) }
+  t.mock.method(h.ctx.model, 'list', async () => ({ data: [primary, starting].map(model => ({ ...model, enabled: true, capabilities: { tools: true, input: ['text', 'image'] }, variants: model.variant ? [{ id: model.variant }] : [] })) }) as any)
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), ...(input.sessionID.startsWith('worker-') ? { outcome: switches.length ? 'succeeded' : 'failed' } : { model: starting }) }) as any)
+  ;(h.ctx.session as any).context = async () => switches.length
+    ? [{ type: 'user', text: 'Continue' }, { type: 'idle', outcome: 'succeeded' }]
+    : [{ type: 'user', text: 'Build' }, { type: 'idle', outcome: 'failed', error: { type: 'provider.internal', status: 500, message: 'Internal server error' } }]
+  const record = await h.plan(1)
+  const approvalsBefore = structuredClone(record.approvals)
+  await h.store.write(record.id, record.revision, current => { current.plannerSession = { previousModel: starting, tokensAtStart: h.tokens } })
+  await h.mutate(record.id, { type: 'start' })
+  await h.finish(0)
+  await until(async () => h.prompts.length === 2)
+  assert.deepEqual(switches, [{ sessionID: h.created[0].id, model: starting }])
+  await h.finish(0, done)
+  await until(async () => h.created.length === 2)
+  await h.finish(1, approve)
+  await until(async () => (await h.store.get(record.id)).tasks[0].status === 'completed')
+  assert.deepEqual((await h.store.get(record.id)).approvals, approvalsBefore)
+  await h.dispose()
+})

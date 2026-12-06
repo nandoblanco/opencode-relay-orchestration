@@ -1074,3 +1074,123 @@ for (const brainstormFirst of [true, false]) test(`planner prompt enforces co-lo
   assert.match(text, /never for native host API calls like VS Code vscode\.window\.showWarningMessage\/showErrorMessage\/showQuickPick, CLI prompts, or backend\/logic edits, even inside mixed files like extension\.js/)
   assert.match(text, /explicitly note in task descriptions when no rendered web UI changed so reviewers do not require screenshots/)
 })
+test('planner retry hook stops on provider.content-filter without switching models or continuing', async t => {
+  const h = await harness()
+  const neon = { providerID: 'test', id: 'gemini-4-neon', variant: 'high' }
+  await h.storage.set('relay/config', { version: 1, roles: { planner: neon }, updatedAt: 'now' })
+  await h.command().execute({ sessionID: 'parent', prompt: { text: 'Policy refusal test' } })
+  const get = h.ctx.session.get
+  t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), outcome: 'failed' }) as any)
+  t.mock.method(h.ctx.session, 'wait', async () => {})
+  const input: any = { sessionID: 'parent', model: neon, error: { type: 'provider.content-filter', message: 'Provider blocked the response' }, attempt: 1, decision: { retry: true, delay: 0 } }
+  await h.hooks.get('retry')(input)
+  for (let i = 0; i < 10; i++) await tick()
+  assert.deepEqual(input.decision, { retry: false })
+  assert.deepEqual(h.switches, ['gemini-4-neon'])
+  assert.equal(h.prompts.length, 1)
+  assert.equal(h.synthetics.length, 1)
+  assert.equal(h.synthetics[0].resume, false)
+  assert.match(h.synthetics[0].text, /content-policy grounds/i)
+  assert.match(h.synthetics[0].text, /rephrase/i)
+  assert.doesNotMatch(h.synthetics[0].text, /Select a working chat model|switched from/i)
+  await h.dispose()
+})
+test('planner retry hook and prompt catch do not recover on permission denial or sibling cancellation', async t => {
+  t.mock.method(console, 'error', () => {})
+  for (const error of [
+    { type: 'permission.rejected', message: 'Permission denied: read' },
+    { type: 'aborted', message: 'Tool execution interrupted' },
+  ]) {
+    const h = await harness(false, true)
+    await h.command().execute({ sessionID: 'parent', prompt: { text: 'Non-outage retry error' } })
+    const get = h.ctx.session.get
+    t.mock.method(h.ctx.session, 'get', async (input: any) => ({ ...await get(input), outcome: 'interrupted' }) as any)
+    t.mock.method(h.ctx.session, 'wait', async () => {})
+    const input: any = { sessionID: 'parent', model: { providerID: 'test', id: 'planner' }, error, attempt: 1, decision: { retry: true, delay: 0 } }
+    await h.hooks.get('retry')(input)
+    for (let i = 0; i < 10; i++) await tick()
+    assert.deepEqual(input.decision, { retry: false })
+    assert.deepEqual(h.switches, ['planner'])
+    assert.equal(h.prompts.length, 1)
+    assert.equal(h.synthetics.length, 0)
+    await h.dispose()
+  }
+  // Prompt catch with Permission.DeclinedError must not fall back or notify model outage.
+  const hDenied = await harness(false, true)
+  t.mock.method(hDenied.ctx.session, 'prompt', async () => { throw { _tag: 'Permission.DeclinedError' } })
+  await assert.rejects(hDenied.command().execute({ sessionID: 'parent', prompt: { text: 'Declined prompt' } }), /draft was retained/)
+  assert.equal(hDenied.prompts.length, 0)
+  assert.equal(hDenied.synthetics.length, 0)
+  await hDenied.dispose()
+})
+test('explorer stops without model replacement on content-policy refusal, permission denial, and sibling cancellation', async t => {
+  t.mock.method(console, 'error', () => {})
+  for (const scenario of ['policy-context', 'policy-retry', 'permission-denied', 'sibling-cancelled'] as const) {
+    const h = await harness(false, true)
+    await h.storage.set('relay/config', { version: 1, roles: { planner: { providerID: 'test', id: 'planner' }, explorer: { providerID: 'test', id: 'explore' } }, updatedAt: 'now' })
+    await h.command().execute({ sessionID: 'parent', prompt: { text: `Explore ${scenario}` } })
+    const switchesBefore = h.switches.length
+    const promptsBefore = h.prompts.length
+    let childID = ''
+    const create = h.ctx.session.create
+    t.mock.method(h.ctx.session, 'create', async (input: any) => { const created = await create(input); childID = created.id; return created })
+    const get = h.ctx.session.get
+    t.mock.method(h.ctx.session, 'get', async (input: any) => ({
+      ...await get(input),
+      ...(input.sessionID === childID ? { outcome: scenario === 'permission-denied' || scenario === 'sibling-cancelled' ? 'interrupted' : 'failed' } : {}),
+    }) as any)
+    t.mock.method(h.ctx.session, 'wait', async ({ sessionID }: any) => {
+      if (sessionID === childID && scenario === 'policy-retry') {
+        const retryInput: any = { sessionID: childID, model: { providerID: 'test', id: 'explore' }, error: { type: 'provider.content-filter', message: 'sensitive_words_detected' }, attempt: 1, decision: { retry: true, delay: 0 } }
+        await h.hooks.get('retry')(retryInput)
+        assert.deepEqual(retryInput.decision, { retry: false })
+      }
+    })
+    ;(h.ctx.session as any).context = async ({ sessionID }: any) => {
+      if (sessionID !== childID) return []
+      if (scenario === 'policy-context') return [{ type: 'user', text: 'q' }, { type: 'idle', outcome: 'failed', error: { type: 'provider.content-filter', message: 'Provider blocked the response' } }]
+      if (scenario === 'permission-denied') return [{ type: 'user', text: 'q' }, { type: 'assistant', error: { type: 'permission.rejected', message: 'Permission denied: read' }, content: [] }]
+      if (scenario === 'sibling-cancelled') return [{ type: 'user', text: 'q' }, { type: 'assistant', error: { type: 'aborted', message: 'Step interrupted' }, content: [{ type: 'tool', state: { status: 'error', error: { type: 'aborted', message: 'Tool execution interrupted' } } }] }]
+      return [{ type: 'user', text: 'q' }]
+    }
+    const call = h.tools.get('relay_explore').execute({ question: 'Check policy handling' }, { sessionID: 'parent', signal: new AbortController().signal })
+    await assert.rejects(call, scenario.startsWith('policy') ? /content-policy grounds/i : /interrupted|permission was denied/i)
+    assert.equal(h.switches.length, switchesBefore)
+    assert.equal(h.prompts.length, promptsBefore + 1)
+    if (scenario.startsWith('policy')) {
+      assert.equal(h.synthetics.length, 1)
+      assert.match(h.synthetics[0].text, /explorer stopped because.*content-policy grounds/i)
+      assert.doesNotMatch(h.synthetics[0].text, /Select a working chat model|switched from/i)
+    } else {
+      assert.equal(h.synthetics.length, 0)
+    }
+    await h.dispose()
+  }
+})
+test('relay_explore persists child session IDs without bumping revision and /relay-audit emits opencode://session links', async () => {
+  const h = await harness()
+  await h.storage.set('relay/config', { version: 1, roles: { builder: { providerID: 'test', id: 'build' }, reviewer: { providerID: 'test', id: 'review' }, explorer: { providerID: 'test', id: 'explore' } }, updatedAt: 'now' })
+  const create = h.ctx.session.create
+  let nextID = 0
+  ;(h.ctx.session as any).create = async (input: any) => { const created = await create(input); return { ...created, id: `ses_explore_${++nextID}` } }
+  ;(h.ctx.session as any).context = async () => [{ type: 'assistant', content: [{ type: 'text', text: 'Found report.ts' }] }]
+  ;(h.ctx.session as any).wait = async () => {}
+  const baseGet = h.ctx.session.get
+  ;(h.ctx.session as any).get = async (input: any) => ({ ...await baseGet(input), outcome: 'succeeded' })
+
+  await h.command().execute({ sessionID: 'ses_parent_01', prompt: { text: 'Audit deep links' } })
+  const before = (await h.store.list())[0]
+  await h.tools.get('relay_explore').execute({ question: 'Where are reports generated?' }, { sessionID: 'ses_parent_01', signal: new AbortController().signal })
+  const after = await h.store.get(before.id)
+  assert.equal(after.revision, before.revision)
+  assert.equal(after.planRevision, before.planRevision)
+  assert.deepEqual(after.explorerSessions, ['ses_explore_1'])
+
+  await h.store.createRun({ recordID: after.id, taskID: 't1', stage: 'build', role: 'builder', model: { providerID: 'test', id: 'build' }, sessionID: 'ses_worker_01', attempt: 1, status: 'reported', startedAt: after.createdAt })
+  const auditPrompt = await h.sendPrompt('/relay-audit', 'ses_parent_01')
+  assert.ok(auditPrompt.includes('planner: ses_parent_01 (opencode://session/ses_parent_01)'))
+  assert.ok(auditPrompt.includes('explorer: ses_explore_1 (opencode://session/ses_explore_1)'))
+  assert.ok(auditPrompt.includes('builder: ses_worker_01 (opencode://session/ses_worker_01)'))
+  assert.match(auditPrompt, /does not unarchive archived sessions/i)
+  await h.dispose()
+})

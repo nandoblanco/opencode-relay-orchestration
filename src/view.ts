@@ -65,6 +65,8 @@ export function interruptionMessage(reason?: string) {
   if (reason === 'escalated: screenshot review unavailable') return 'Screenshot review unavailable. Configure a reviewer model with image input and validate it or run the image probe, then resolve the blocked task and resume.'
   if (reason === 'escalated: screenshot changed after check') return 'Screenshot changed after check. Restore the verification output, resolve the blocked task and resume to recheck the screenshot before review.'
   if (reason === 'escalated: worker timed out') return 'Worker timed out after inactivity. Inspect its session or retry with /relay-retry (or adjust limits.workerTimeoutMs in /relay-configure).'
+  if (reason === 'escalated: worker stopped on content policy') return 'Worker stopped because the model refused the request on content-policy grounds. Review and rephrase the task before resuming.'
+  if (reason === 'escalated: worker permission denied') return 'Worker stopped because a permission was denied. Review permissions or task scope, then /relay-resume or /relay-cancel.'
   if (reason.startsWith('escalated: screenshot cap exceeded')) return `Screenshot cap exceeded (${reason.slice(35).trim()}). Reduce saved screenshots to representative changed views, then use /relay-retry.`
   if (reason.startsWith('verification unavailable: ')) return `Verification unavailable: ${reason.slice(26)}. Configure the environment, then resume.`
   if (reason.startsWith('manual verification required: ')) return `Manual verification required: ${reason.slice(30)}. Record your verification, then resume.`

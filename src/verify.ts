@@ -2,6 +2,7 @@ import { stat, readdir, readFile } from 'node:fs/promises'
 import { resolve, join, dirname, delimiter, relative, isAbsolute, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import type { Check, Evidence } from './model.ts'
 
 export type Preflight = { childProcess: boolean; checks: { checkID: string; available: boolean; reason?: string }[] }
@@ -84,8 +85,10 @@ async function commandScriptFiles(directory: string, command: string, depth = 0)
     }
     for (const token of tokens) {
       if (!/\.(?:m?[jt]s|c[jt]s)$/i.test(token)) continue
-      const candidate = resolve(segDir, token)
-      try { if ((await stat(candidate)).isFile()) files.push(candidate) } catch {}
+      try {
+        const candidate = /^file:/i.test(token) ? fileURLToPath(token) : resolve(segDir, token)
+        if ((await stat(candidate)).isFile()) files.push(candidate)
+      } catch {}
     }
   }
   return [...new Set(files)]

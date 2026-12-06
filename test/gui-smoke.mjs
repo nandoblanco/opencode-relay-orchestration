@@ -657,6 +657,64 @@ try {
       assert.equal(await page.locator('.relay-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
       await page.screenshot({ path: join(root, `.screenshots/m7-scope-final-${width}.png`), fullPage: true })
     }
+    if (width === 320 || width === 280) {
+      await page.evaluate(record => {
+        window.smoke.records = [{
+          ...record,
+          schemaVersion: 3,
+          phase: 'interrupted',
+          interruptReason: 'escalated: worker stopped on content policy',
+          sessionID: 'ses_planner_gui01',
+          explorerSessions: ['ses_explorer_gui01'],
+          tasks: [
+            { id: 't-link-1', title: 'Audit session links and retry safety', status: 'blocked', owner: { role: 'builder', sessionID: 'ses_builder_gui01' }, fixCycles: 1, updatedAt: record.updatedAt },
+            { id: 't-link-2', title: 'Review report output', status: 'completed', owner: { role: 'reviewer', sessionID: 'ses_reviewer_gui01' }, fixCycles: 0, updatedAt: record.updatedAt },
+          ],
+          checks: [],
+        }]
+        window.smoke.runs = [
+          { id: 'run-b1', recordID: record.id, taskID: 't-link-1', stage: 'build', role: 'builder', model: { providerID: 'test', id: 'build' }, sessionID: 'ses_builder_gui01', attempt: 1, status: 'failed', startedAt: record.createdAt },
+          { id: 'run-r1', recordID: record.id, taskID: 't-link-2', stage: 'review', role: 'reviewer', model: { providerID: 'test', id: 'review' }, sessionID: 'ses_reviewer_gui01', attempt: 1, status: 'reported', startedAt: record.createdAt, report: { verdict: 'approve', summary: 'Checked links', findings: [] } },
+        ]
+        window.smoke.evidence = []
+      }, record)
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+      await page.getByText('Worker stopped because the model refused the request on content-policy grounds. Review and rephrase the task before resuming.', { exact: true }).waitFor()
+      await page.getByText('Owner session: ses_builder_gui01', { exact: true }).waitFor()
+      const taskLink = page.getByRole('link', { name: 'opencode://session/ses_builder_gui01', exact: true }).first()
+      assert.equal(await taskLink.getAttribute('href'), 'opencode://session/ses_builder_gui01')
+      await page.getByRole('button', { name: 'Copy session link', exact: true }).first().click()
+      assert.equal(await page.evaluate(() => window.smoke.copied), 'opencode://session/ses_builder_gui01')
+      const auditDetails = page.locator('details.relay-audit')
+      if (await auditDetails.getAttribute('open') === null) await auditDetails.locator('summary').click()
+      await page.getByRole('heading', { name: 'Sessions', exact: true }).waitFor()
+      for (const id of ['ses_planner_gui01', 'ses_explorer_gui01', 'ses_builder_gui01', 'ses_reviewer_gui01']) {
+        assert.equal(await auditDetails.getByRole('link', { name: `opencode://session/${id}`, exact: true }).getAttribute('href'), `opencode://session/${id}`)
+      }
+      await auditDetails.getByText(/does not unarchive archived sessions/i).waitFor()
+      await auditDetails.getByRole('button', { name: 'Copy explorer link', exact: true }).click()
+      assert.equal(await page.evaluate(() => window.smoke.copied), 'opencode://session/ses_explorer_gui01')
+      await auditDetails.getByRole('status').filter({ hasText: 'Copied opencode://session/ses_explorer_gui01' }).waitFor()
+      assert.equal(await page.locator('.relay-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+      if (width === 320) {
+        for (const captureWidth of [1280, 390]) {
+          await page.setViewportSize({ width: captureWidth, height: 1000 })
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+          assert.equal(await page.locator('.relay-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+          await page.screenshot({ path: join(root, `.screenshots/session-links-${captureWidth}.png`), fullPage: true })
+        }
+        await page.evaluate(() => { window.smoke.setMode('light'); document.body.style.background = '#ffffff' })
+        await page.setViewportSize({ width: 390, height: 1000 })
+        assert.equal(await page.locator('.relay-panel').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+        await page.screenshot({ path: join(root, '.screenshots/session-links-light-390.png'), fullPage: true })
+        await page.evaluate(() => { window.smoke.setMode('dark'); document.body.style.background = '#17191c' })
+        await page.setViewportSize({ width, height: 1000 })
+      } else {
+        await page.screenshot({ path: join(root, '.screenshots/session-links-280.png'), fullPage: true })
+      }
+      if (await auditDetails.getAttribute('open') !== null) await auditDetails.locator('summary').click()
+      await page.evaluate(() => { window.smoke.runs = [] })
+    }
     await page.evaluate(() => {
       window.smoke.records[0].phase = 'draft'
       window.smoke.records[0].checks = [{ id: 'scroll-check', name: 'Scroll check', adapter: 'command', command: 'npm test', policy: 'automated-required' }]

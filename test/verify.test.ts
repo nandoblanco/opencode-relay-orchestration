@@ -6,6 +6,7 @@ import type { Check } from '../src/model.ts'
 import { mkdir, mkdtemp, writeFile, rm, utimes, symlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
+import { pathToFileURL } from 'node:url'
 const check: Check = { id: 'check', name: 'Test', adapter: 'command', command: 'test', policy: 'automated-required' }
 test('non-Windows checks detach, kill the process group and fall back to child kill', async t => {
   t.mock.property(process, 'platform', 'linux')
@@ -184,6 +185,14 @@ test('preflight resolves Playwright via junction/ancestor stat, external script 
     assert.equal(viaDirect.checks[0].available, true)
     const viaNpm = await preflight(appDir, [{ ...check, adapter: 'playwright', command: 'npm run verify:ui' }])
     assert.equal(viaNpm.checks[0].available, true)
+
+    // A local runner can receive its shared Playwright import URL through argv.
+    const sharedEntry = join(toolsPw, 'shared entry.mjs')
+    await writeFile(sharedEntry, 'export const chromium = {};\n')
+    const viaArgument = await preflight(appDir, [{ ...check, adapter: 'playwright', command: `node missing.mjs "${pathToFileURL(sharedEntry).href}"` }])
+    assert.equal(viaArgument.checks[0].available, true, 'Shared Playwright file-URL arguments must be detected')
+    const malformed = await preflight(appDir, [{ ...check, adapter: 'playwright', command: 'node missing.mjs file:///bad%ZZ.mjs' }])
+    assert.equal(malformed.checks[0].reason, 'Playwright package unavailable')
 
     // Junction / symlink inside app/node_modules/playwright resolves via stat even when createRequire.resolve fails
     await mkdir(join(appDir, 'node_modules'), { recursive: true })
