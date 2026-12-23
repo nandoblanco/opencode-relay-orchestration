@@ -1,5 +1,5 @@
 import { Plugin, Panel, Command, Style, type Context as PluginContext } from '@opencode/plugin/gui'
-import { createEffect, createSignal, createMemo, onCleanup, untrack, For, Show } from 'solid-js'
+import { createComputed, createRoot, createEffect, createSignal, createMemo, onCleanup, untrack, For, Show } from 'solid-js'
 import { RelayRpc, type RelayApi } from './rpc.ts'
 import { isFinalTask, checkScope, type RecordInfo, type Status, type Op, type Owner, type RunInfo, type Check, type CheckPatch, type Evidence } from './model.ts'
 import { recordView, visibleError, approvalMessage, pendingMessage, signOffMessage, signOffError } from './view.ts'
@@ -510,5 +510,38 @@ export default Plugin.define({ setup(ctx) {
   ctx.add(Style, css)
   const tab = { id: 'relay-status', title: 'Relay', closable: 'hover' as const }
   ctx.add(Panel, { id: 'relay-status', region: 'side', list: () => [tab], render: () => <RelayPanel ctx={ctx} /> })
-  ctx.add(Command, { id: 'relay-status', title: 'Relay status', slash: { name: 'relay-status' }, run: () => { const session = ctx.sessions.current(); if (session) ctx.layout.open(`${ctx.id}:relay-status`, session) } })
+  ctx.add(Command, { id: 'relay-status', title: 'Relay status', slash: { name: 'relay-status' }, run: () => {
+    const session = ctx.sessions.current()
+    if (!session) return
+    const panelKey = `${ctx.id}:relay-status`
+    ctx.layout.open(panelKey, session)
+    if (typeof document !== 'undefined' && !ctx.layout.narrow?.() && !ctx.layout.side?.opened?.(session) && ctx.layout.state?.(panelKey, session) === 'active' && document.getElementById('review-panel')?.getAttribute('aria-hidden') === 'true') {
+      ctx.commands?.run?.('review.toggle')
+      if (!ctx.layout.side?.opened?.(session) && document.getElementById('review-panel')?.getAttribute('aria-hidden') === 'true') {
+        ctx.tabs.open({ server: session.server.id, id: session.id })
+        // Tab registration commits in a Solid transition, not before tabs.open returns.
+        let frames = 60
+        const debug = false
+        let cancelled = false
+        const dispose = createRoot((dispose) => {
+          createComputed(() => {
+            const current = ctx.sessions.current()
+            if (current?.id !== session.id || current.server.id !== session.server.id || ctx.layout.narrow() || ctx.layout.state(panelKey, session) !== 'active') cancelled = true
+          })
+          return dispose
+        })
+        const reveal = () => {
+          const current = ctx.sessions.current()
+          if (cancelled || current?.id !== session.id || current.server.id !== session.server.id || ctx.layout.narrow?.() || ctx.layout.state(panelKey, session) !== 'active') { dispose(); return }
+          if (ctx.layout.side.opened(session) || document.getElementById('review-panel')?.getAttribute('aria-hidden') !== 'true') { dispose(); return }
+          ctx.layout.open(panelKey, session)
+          if (debug) console.log('[panel-recovery]', { remaining: frames, opened: ctx.layout.side.opened(session) })
+          if (ctx.layout.side.opened(session)) { dispose(); return }
+          if (--frames) requestAnimationFrame(reveal)
+          else { dispose(); ctx.toast.show({ title: 'Unable to open panel', description: 'The session tab did not become ready. Try opening the panel again.', variant: 'error' }) }
+        }
+        requestAnimationFrame(reveal)
+      }
+    }
+  } })
 } })

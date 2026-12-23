@@ -9,6 +9,8 @@
 
 *Note: Previews were rendered in headless Chromium via Playwright from the plugin's actual Desktop (`dist/gui-experimental.cjs`) and TUI (`src/tui.ts`) UI code using synthetic fixture data and a simulated host frame, rather than captured from a live OpenCode window or terminal.*
 
+> **Compatibility notice:** The legacy Electron GUI bundle is verified with OpenCode Desktop 2.4.1 through 2.4.6. OpenCode Desktop 2.6.0 and later require the `plugin.toml` Psychoscript GUI contract and do not load this legacy `.cjs` GUI bundle. The server and TUI entrypoints remain available independently.
+
 ## OpenCode Desktop, TUI & Mobile Support
 
 **Available in OpenCode Desktop, TUI, and Mobile chat.** Inspect active Relay records, tasks, verification checks, evidence, approvals, role validation, and redacted audit summaries in a persistent `Relay` side panel (`opencode-relay-orchestration:relay-status`), trigger zero-token TUI commands via `/relay-*` or `Ctrl+P`, or run all 24 `/relay*` slash commands directly from Desktop, CLI, or plain-text Mobile chat (`ctx.session.hook('prompt')`).
